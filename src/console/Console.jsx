@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { request } from "./api";
+
+const MarkdownViewer = lazy(() => import("./MarkdownViewer"));
 
 const date = new Intl.DateTimeFormat("zh-CN", {
   dateStyle: "medium",
@@ -359,6 +361,7 @@ export default function Console() {
   const [failure, setFailure] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
+  const isMarkdown = location.pathname === "/markdown";
   useEffect(() => {
     const controller = new AbortController();
     request("/api/state", { signal: controller.signal })
@@ -375,9 +378,18 @@ export default function Console() {
   }, []);
   useEffect(() => {
     if (session === undefined) return;
-    const target = session ? "/subscription" : "/login";
-    if (location.pathname !== target) navigate(target, { replace: true });
-  }, [session, location.pathname, navigate]);
+    if (!session && location.pathname !== "/login") {
+      navigate("/login", { replace: true, state: { from: location.pathname } });
+    } else if (
+      session &&
+      (location.pathname === "/" || location.pathname === "/login")
+    ) {
+      navigate(
+        location.state?.from === "/markdown" ? "/markdown" : "/subscription",
+        { replace: true },
+      );
+    }
+  }, [session, location.pathname, location.state, navigate]);
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       <header className="border-b border-slate-200 bg-white">
@@ -389,9 +401,29 @@ export default function Console() {
             height="64"
             className="h-16 w-16 shrink-0 object-contain"
           />
-          <span className="text-sm text-slate-500">
-            {session ? "管理员" : "订阅管理台"}
-          </span>
+          {session ? (
+            <nav
+              aria-label="平台导航"
+              className="flex flex-wrap justify-end gap-2"
+            >
+              {[
+                { to: "/subscription", label: "订阅管理" },
+                { to: "/markdown", label: "Markdown 预览" },
+              ].map((item) => (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  className={({ isActive }) =>
+                    `inline-flex min-h-[44px] items-center rounded-xl px-3 py-2 text-sm font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-600 ${isActive ? "bg-indigo-50 text-indigo-700" : "text-slate-600 hover:bg-slate-50"}`
+                  }
+                >
+                  {item.label}
+                </NavLink>
+              ))}
+            </nav>
+          ) : (
+            <span className="text-sm text-slate-500">订阅管理台</span>
+          )}
         </div>
       </header>
       <main className="mx-auto max-w-6xl px-5 py-10 sm:px-8 sm:py-16">
@@ -423,6 +455,16 @@ export default function Console() {
           >
             正在连接管理台…
           </p>
+        ) : session && isMarkdown ? (
+          <Suspense
+            fallback={
+              <p role="status" className="py-16 text-center text-slate-500">
+                正在载入 Markdown 预览…
+              </p>
+            }
+          >
+            <MarkdownViewer />
+          </Suspense>
         ) : session ? (
           <Dashboard
             session={session}

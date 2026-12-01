@@ -164,7 +164,7 @@ def login(environ, start, payload):
 
 def static_file(path, start):
     root = Path(os.environ.get("VPN_WEB_ROOT", str(ROOT.parent / "build"))).resolve()
-    if path in ("/", "/login", "/subscription") or path == "/examples" or path.startswith("/examples/"):
+    if path in ("/", "/login", "/subscription", "/markdown") or path == "/examples" or path.startswith("/examples/"):
         file = root / "index.html"
     elif path.startswith("/static/") or path in ("/favicon.ico", "/manifest.json", "/robots.txt", "/logo192.png", "/logo512.png"):
         file = (root / path.lstrip("/")).resolve()

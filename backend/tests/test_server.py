@@ -125,7 +125,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call("/api/state", cookie="vpn_session=legacy-session")["status"], 401)
 
     def test_static_routes_and_private_files(self):
-        for path in ["/", "/login", "/subscription", "/examples/regular"]:
+        for path in ["/", "/login", "/subscription", "/markdown", "/examples/regular"]:
             self.assertEqual(self.call(path)["status"], 200)
         self.assertEqual(self.call("/static/../../server.py")["status"], 404)
         self.assertEqual(self.call("/api/state")["status"], 401)
