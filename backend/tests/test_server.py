@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +28,8 @@ class ConsoleTests(unittest.TestCase):
             "VPN_BASE_URL": "https://console.example",
             "VPN_WEB_ROOT": str(self.root / "web"),
             "VPN_ADMIN_PASSWORD_HASH": self.encoded,
+            "VPN_HY2_STATS_URL": "",
+            "VPN_XRAY_STATS_SERVER": "",
         })
         self.env.start()
         server.initialize()
@@ -69,6 +72,61 @@ class ConsoleTests(unittest.TestCase):
         r = self.call("/api/session", "POST", {"username": server.ADMIN_USERNAME, "password": self.password})
         for flag in ["HttpOnly", "SameSite=Strict", "Secure", "Max-Age=14400"]:
             self.assertIn(flag, r["headers"]["Set-Cookie"])
+
+    def test_usage_requires_admin_and_supports_unconfigured_nodes(self):
+        with patch.object(server, "subscription_usage", wraps=server.subscription_usage) as usage:
+            self.assertEqual(self.call("/api/usage")["status"], 401)
+            usage.assert_not_called()
+        self.login()
+        result = self.call("/api/usage")
+        self.assertEqual(result["status"], 200)
+        self.assertEqual(json.loads(result["body"])["sources"], [])
+
+    def test_usage_reads_only_the_subscription_accounts(self):
+        self.login()
+        node_env = {
+            "VPN_HY2_STATS_URL": "http://127.0.0.1:9999",
+            "VPN_HY2_STATS_ID": "fixture-hy2",
+            "VPN_HY2_STATS_SECRET": "fixture-secret",
+            "VPN_XRAY_STATS_SERVER": "127.0.0.1:10085",
+            "VPN_XRAY_STATS_EMAIL": "fixture-xray",
+        }
+        xray_online = {"stat": {"name": "user>>>fixture-xray>>>online"}}
+        xray_traffic = {"stat": [
+            {"name": "user>>>unrelated>>>traffic>>>uplink", "value": "999"},
+            {"name": "user>>>fixture-xray>>>traffic>>>uplink", "value": "1024"},
+            {"name": "user>>>fixture-xray>>>traffic>>>downlink", "value": "2048"},
+        ]}
+        xray_results = [subprocess.CompletedProcess([], 0, stdout=json.dumps(data).encode())
+                        for data in (xray_online, xray_traffic)]
+        with patch.dict(os.environ, node_env), \
+             patch.object(server, "hysteria_stats", side_effect=[
+                 {"fixture-hy2": 2, "other": 99},
+                 {"fixture-hy2": {"tx": 512, "rx": 4096}, "other": {"tx": 9999, "rx": 0}},
+             ]) as hysteria, \
+             patch.object(server.subprocess, "run", side_effect=xray_results) as xray:
+            result = self.call("/api/usage")
+
+        self.assertEqual(result["status"], 200)
+        self.assertEqual(json.loads(result["body"])["sources"], [
+            {"protocol": "hysteria2", "onlineCount": 2, "uploadBytes": 512, "downloadBytes": 4096},
+            {"protocol": "xray", "onlineCount": 0, "uploadBytes": 1024, "downloadBytes": 2048},
+        ])
+        self.assertEqual([call.args[1] for call in hysteria.call_args_list], ["/online", "/traffic"])
+        self.assertTrue(all("-reset" not in call.args[0] for call in xray.call_args_list))
+        self.assertNotIn(b"fixture-secret", result["body"])
+
+    def test_usage_distinguishes_zero_from_unavailable(self):
+        self.login()
+        with patch.dict(os.environ, {
+            "VPN_HY2_STATS_URL": "http://127.0.0.1:9999",
+            "VPN_HY2_STATS_ID": "fixture-hy2",
+            "VPN_HY2_STATS_SECRET": "fixture-secret",
+        }), patch.object(server, "hysteria_stats", side_effect=[{}, None]):
+            result = self.call("/api/usage")
+        self.assertEqual(json.loads(result["body"])["sources"], [
+            {"protocol": "hysteria2", "onlineCount": 0, "uploadBytes": None, "downloadBytes": None},
+        ])
 
     def test_wrong_username_or_password_and_old_key_rejected(self):
         for data in [{"username": "other", "password": self.password}, {"username": server.ADMIN_USERNAME, "password": "incorrect"}, {"key": "old-admin-key"}, {"username": "管理员", "password": self.password}]:

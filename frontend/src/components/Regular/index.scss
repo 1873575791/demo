@@ -1,0 +1,34 @@
+.text-effect {
+  display: flow-root;
+  min-height: 9rem;
+  margin-top: 1rem;
+  padding: clamp(1rem, 4vw, 2rem);
+  border: 1px solid var(--ui-line);
+  border-radius: 14px;
+  background: var(--ui-background);
+  color: var(--ui-muted);
+  line-height: 2;
+}
+
+.text-effect img {
+  float: left;
+  width: clamp(3.75rem, 18vw, 6.5rem);
+  height: auto;
+  margin: 0 .9rem .1rem 0;
+  padding: .5rem;
+  border-radius: 50%;
+  background: var(--ui-tint);
+  shape-outside: circle(50%);
+}
+
+.text-effect span {
+  color: var(--ui-ink);
+  background: linear-gradient(90deg, #366ef0, #a0bcff) right bottom / 0 2px no-repeat;
+  transition: background-size .25s ease;
+}
+
+.text-effect span:hover,
+.text-effect span:focus-visible {
+  background-position: left bottom;
+  background-size: 100% 2px;
+}

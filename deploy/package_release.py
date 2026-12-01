@@ -7,6 +7,9 @@ import shutil
 import subprocess
 
 root = Path(__file__).resolve().parents[1]
+build = root / "frontend" / "build"
+if not (build / "index.html").is_file():
+    raise SystemExit("Build the frontend first (cd frontend && npm run build)")
 target = root / "release-package"
 if target.exists():
     shutil.rmtree(target)
@@ -15,9 +18,7 @@ source = os.environ.get("GITHUB_SHA") or subprocess.check_output(["git", "rev-pa
 if not re.fullmatch("[0-9a-f]{40}", source):
     raise SystemExit("Invalid source revision")
 files = [(root / "backend" / name, Path("backend") / name) for name in ["server.py", "configure_admin.py"]]
-files += [(p, Path("web") / p.relative_to(root / "build")) for p in (root / "build").rglob("*") if p.is_file() and p.suffix != ".map"]
-if not (root / "build" / "index.html").is_file():
-    raise SystemExit("Build the frontend first")
+files += [(p, Path("web") / p.relative_to(build)) for p in build.rglob("*") if p.is_file() and p.suffix != ".map"]
 sums = []
 for original, relative in sorted(files):
     dest = target / relative

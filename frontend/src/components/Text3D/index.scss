@@ -1,0 +1,28 @@
+.text3D {
+  display: grid;
+  min-height: clamp(15rem, 45vw, 27rem);
+  place-items: center;
+  overflow: hidden;
+  border-radius: 14px;
+  background: radial-gradient(ellipse at 50% 35%, #2c5089, #111d38 70%);
+}
+
+.text3D .text {
+  isolation: isolate;
+  position: relative;
+  color: #f1f5ff;
+  font-size: clamp(1.8rem, 8vw, 6rem);
+  font-weight: 800;
+  letter-spacing: .035em;
+}
+
+.text3D .text::after {
+  content: 'DARKNESS';
+  color: #040b19;
+  position: absolute;
+  inset: 0;
+  transform: skewX(36deg) scaleY(.4) translate(-.1em, .95em);
+  z-index: -1;
+  filter: blur(3px);
+  mask-image: linear-gradient(transparent, #000 68%);
+}

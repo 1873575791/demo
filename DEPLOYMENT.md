@@ -4,24 +4,23 @@ The login and subscription pages are part of this demo project. Existing example
 
 ## Local development
 
+Start the [frontend](frontend/README.md) by itself to use the hosted API. Start the [backend](backend/README.md) separately when developing API changes.
+
 ```sh
+cd frontend
 npm ci --ignore-scripts
-export VPN_BASE_URL=http://localhost:3000
-# Use a local test password; this command reads it without echoing it.
-export VPN_ADMIN_PASSWORD_HASH="$(python3 -c 'import getpass,sys;sys.path.insert(0,"backend");from server import hash_password;print(hash_password(getpass.getpass()))')"
-python3 backend/server.py
-# In another terminal:
-npm start
+npm run start
 ```
 
-The account is fixed to `18735755791`. The actual password is supplied only on the server. Neither the password nor its hash is committed. Sessions use HttpOnly/Secure/SameSite cookies, a four-hour expiry, origin checks and CSRF protection. Login attempts are rate-limited in SQLite. Key-based login and email login are replaced by account/password login.
+The existing production release packages `frontend/build` as `web/` and configures the Python service to serve it with `VPN_WEB_ROOT`. To host the frontend separately, serve `frontend/build` with HTML history fallback and forward `/api/`, `/sub/`, and `/healthz` to the Python service on the same public origin. Set `VPN_BASE_URL` on the backend to that origin and forward the browser's `Origin` header.
 
 ## Tests and build
 
 ```sh
-python3 -m unittest discover -s backend/tests -v
-CI=true npm test -- --watchAll=false --runInBand
-GENERATE_SOURCEMAP=false npm run build
+(cd backend && python3 -m unittest discover -s tests -v)
+python3 -m unittest discover -s deploy/tests -v
+CI=true npm --prefix frontend test -- --watchAll=false --runInBand
+GENERATE_SOURCEMAP=false npm --prefix frontend run build
 ```
 
 The original example pages still have their existing lint warnings. They are lazy-loaded separately from the console. They do not stop production compilation; compilation errors and failed tests stop publication.
@@ -38,6 +37,32 @@ sudo python3 deploy/bootstrap.py
 The password helper prompts twice with hidden input, writes only a salted PBKDF2-SHA256 hash to `/etc/vpn-console-admin.env` (root-only), and prints no secret. The bootstrap requires the existing `/opt/vpn-console` backend/virtualenv, `/var/lib/vpn-console` database and `zmlproxy.icu` Nginx virtual host. It backs up the database and virtual host before modifying them. It preserves the current subscription token and configuration, disables the previous frontend sync timer after successful cutover, and enables the new deployment timer.
 
 The administrator password is a server setting. Pushing new code never resets it. The real subscription YAML/JSON, tokens, SQLite state, environment files, SMTP settings and VPN keys must remain outside Git.
+
+## Subscription usage metrics
+
+Connect each node that appears in this subscription to the console. The backend reads the nodes on loopback and returns only aggregate counts and byte totals to the signed-in administrator. The client counts from Hysteria 2 and the source IP counts from Xray are shown separately. The same device can appear on both nodes, and multiple devices can share an IP address.
+
+- **Hysteria 2**. Set `trafficStats.listen` to `127.0.0.1:9999` and set `trafficStats.secret` in the node's existing server configuration. Set `VPN_HY2_STATS_ID` to the statistics ID for the authentication identity in this subscription. See the [Hysteria 2 Traffic Stats API](https://hysteria.network/docs/advanced/Traffic-Stats-API/).
+- **Xray**. Enable `StatsService` on a loopback API listener such as `127.0.0.1:10085`, set `stats` to `{}`, and enable `statsUserUplink`, `statsUserDownlink`, and `statsUserOnline` for the subscriber's policy level. Set `VPN_XRAY_STATS_EMAIL` to the matching subscriber's `email` in the Xray inbound. The console invokes the installed `xray api statsonline` and `statsquery` commands. If the console service cannot find `xray` on its `PATH`, set `VPN_XRAY_BINARY` to the executable's absolute path. See the [Xray API](https://xtls.github.io/en/config/api.html) and [Xray policy](https://xtls.github.io/en/config/policy.html).
+
+Store server-side settings in `/etc/vpn-console-usage.env` with mode `0600`. Include the lines for the nodes you have configured and replace the example IDs and secret.
+
+```ini
+VPN_HY2_STATS_URL=http://127.0.0.1:9999
+VPN_HY2_STATS_ID=subscription-id
+VPN_HY2_STATS_SECRET=replace-with-the-node-stats-secret
+VPN_XRAY_STATS_SERVER=127.0.0.1:10085
+VPN_XRAY_STATS_EMAIL=subscription-email
+```
+
+Add the following drop-in with `sudo systemctl edit vpn-console`, then run `sudo systemctl restart vpn-console` after the node statistics endpoints are enabled and the console release is installed.
+
+```ini
+[Service]
+EnvironmentFile=-/etc/vpn-console-usage.env
+```
+
+The dashboard refreshes every 15 seconds while it is open. Traffic is upload plus download from the node counters for the configured subscription identities. It starts when node counting is enabled and resets when the node counters reset. Rotating the Clash download link leaves the existing node identities and their counters in place.
 
 ## Automatic deployment
 
