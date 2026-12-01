@@ -1,24 +1,25 @@
 {
   "files": {
-    "main.css": "/static/css/main.4cd86b05.css",
-    "main.js": "/static/js/main.053cb37f.js",
-    "static/js/966.10e76cfb.chunk.js": "/static/js/966.10e76cfb.chunk.js",
-    "static/css/66.15d3abe0.chunk.css": "/static/css/66.15d3abe0.chunk.css",
-    "static/js/66.9ddd12e0.chunk.js": "/static/js/66.9ddd12e0.chunk.js",
-    "static/css/530.8a0c4bed.chunk.css": "/static/css/530.8a0c4bed.chunk.css",
-    "static/js/530.b78b8720.chunk.js": "/static/js/530.b78b8720.chunk.js",
-    "static/css/708.f025f7e7.chunk.css": "/static/css/708.f025f7e7.chunk.css",
+    "main.css": "/static/css/main.687a0da3.css",
+    "main.js": "/static/js/main.90d4cac0.js",
+    "static/css/646.39d23fd7.chunk.css": "/static/css/646.39d23fd7.chunk.css",
+    "static/js/646.d17e996b.chunk.js": "/static/js/646.d17e996b.chunk.js",
+    "static/css/66.aa4320fb.chunk.css": "/static/css/66.aa4320fb.chunk.css",
+    "static/js/66.11c98113.chunk.js": "/static/js/66.11c98113.chunk.js",
+    "static/css/530.e8feef0a.chunk.css": "/static/css/530.e8feef0a.chunk.css",
+    "static/js/530.ec70b8c4.chunk.js": "/static/js/530.ec70b8c4.chunk.js",
+    "static/css/708.69ec9ce1.chunk.css": "/static/css/708.69ec9ce1.chunk.css",
     "static/js/708.350f56e8.chunk.js": "/static/js/708.350f56e8.chunk.js",
-    "static/css/138.8f902a8d.chunk.css": "/static/css/138.8f902a8d.chunk.css",
-    "static/js/138.58d38abc.chunk.js": "/static/js/138.58d38abc.chunk.js",
+    "static/css/138.97c18ba9.chunk.css": "/static/css/138.97c18ba9.chunk.css",
+    "static/js/138.c483d54d.chunk.js": "/static/js/138.c483d54d.chunk.js",
     "static/css/668.3cf179a9.chunk.css": "/static/css/668.3cf179a9.chunk.css",
-    "static/js/668.27c014ef.chunk.js": "/static/js/668.27c014ef.chunk.js",
+    "static/js/668.b25ae146.chunk.js": "/static/js/668.b25ae146.chunk.js",
     "static/js/567.6341a306.chunk.js": "/static/js/567.6341a306.chunk.js",
     "static/js/665.8e489abb.chunk.js": "/static/js/665.8e489abb.chunk.js",
     "index.html": "/index.html"
   },
   "entrypoints": [
-    "static/css/main.4cd86b05.css",
-    "static/js/main.053cb37f.js"
+    "static/css/main.687a0da3.css",
+    "static/js/main.90d4cac0.js"
   ]
 }

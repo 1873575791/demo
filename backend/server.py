@@ -2,11 +2,13 @@
 
 import hashlib
 import hmac
+import http.client
 import json
 import mimetypes
 import os
 import secrets
 import sqlite3
+import subprocess
 import time
 from contextlib import contextmanager
 from http.cookies import CookieError, SimpleCookie
@@ -132,6 +134,95 @@ def public_state(db, csrf):
     }
 
 
+def metric_count(value):
+    # Xray's JSON encodes protobuf int64 values as decimal strings.
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 20:
+        value = int(value)
+    return value if type(value) is int and 0 <= value < 2**64 else None
+
+
+def hysteria_stats(endpoint, path, secret):
+    try:
+        address = urlsplit(endpoint)
+        if address.scheme != "http" or address.hostname not in ("127.0.0.1", "::1") or not address.port:
+            return None
+        connection = http.client.HTTPConnection(address.hostname, address.port, timeout=1)
+        try:
+            connection.request("GET", path, headers={"Authorization": secret})
+            reply = connection.getresponse()
+            if reply.status != 200:
+                return None
+            limit = 256 * 1024
+            body = reply.read(limit + 1)
+            if len(body) > limit:
+                return None
+            data = json.loads(body)
+            return data if isinstance(data, dict) else None
+        finally:
+            connection.close()
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+
+
+def xray_stats(address, command, argument):
+    try:
+        endpoint = urlsplit("//" + address)
+        if endpoint.hostname not in ("127.0.0.1", "::1") or not endpoint.port or endpoint.netloc != address:
+            return {}
+        result = subprocess.run(
+            [os.environ.get("VPN_XRAY_BINARY", "xray"), "api", command, f"-server={address}", "-timeout=1", argument],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1.5,
+        )
+        data = json.loads(result.stdout)
+        return data if isinstance(data, dict) else {}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+
+
+def subscription_usage():
+    sources = []
+    hysteria_url = os.environ.get("VPN_HY2_STATS_URL")
+    if hysteria_url:
+        client_id = os.environ.get("VPN_HY2_STATS_ID")
+        secret = os.environ.get("VPN_HY2_STATS_SECRET")
+        online = traffic = None
+        if client_id and secret:
+            online = hysteria_stats(hysteria_url, "/online", secret)
+            traffic = hysteria_stats(hysteria_url, "/traffic", secret)
+        counters = traffic.get(client_id, {"tx": 0, "rx": 0}) if traffic is not None else None
+        counters = counters if isinstance(counters, dict) else {}
+        sources.append({
+            "protocol": "hysteria2",
+            "onlineCount": metric_count(online.get(client_id, 0)) if online is not None else None,
+            "uploadBytes": metric_count(counters.get("tx")),
+            "downloadBytes": metric_count(counters.get("rx")),
+        })
+
+    xray_address = os.environ.get("VPN_XRAY_STATS_SERVER")
+    if xray_address:
+        email = os.environ.get("VPN_XRAY_STATS_EMAIL")
+        prefix = f"user>>>{email}>>>"
+        online_name = prefix + "online"
+        online = {}
+        traffic = []
+        if email:
+            online = xray_stats(xray_address, "statsonline", f"-email={email}").get("stat")
+            traffic = xray_stats(xray_address, "statsquery", "-pattern=" + prefix + "traffic>>>").get("stat")
+        counters = {
+            row["name"]: metric_count(row.get("value", 0))
+            for row in traffic if isinstance(row, dict) and isinstance(row.get("name"), str)
+        } if isinstance(traffic, list) else {}
+        sources.append({
+            "protocol": "xray",
+            "onlineCount": metric_count(online.get("value", 0))
+            if isinstance(online, dict) and online.get("name") == online_name else None,
+            "uploadBytes": counters.get(prefix + "traffic>>>uplink"),
+            "downloadBytes": counters.get(prefix + "traffic>>>downlink"),
+        })
+
+    return {"sources": sources, "observedAt": int(time.time())}
+
+
 def login(environ, start, payload):
     encoded = password_hash()
     if not encoded:
@@ -163,7 +254,10 @@ def login(environ, start, payload):
 
 
 def static_file(path, start):
-    root = Path(os.environ.get("VPN_WEB_ROOT", str(ROOT.parent / "build"))).resolve()
+    web_root = os.environ.get("VPN_WEB_ROOT")
+    if not web_root:
+        return None
+    root = Path(web_root).resolve()
     if path in ("/", "/login", "/subscription", "/markdown") or path == "/examples" or path.startswith("/examples/"):
         file = root / "index.html"
     elif path.startswith("/static/") or path in ("/favicon.ico", "/manifest.json", "/robots.txt", "/logo192.png", "/logo512.png"):
@@ -196,9 +290,7 @@ def dispatch(environ, start):
     if method == "GET" and path == "/healthz":
         return response(start, "200 OK", {"ok": True, "revision": os.environ.get("VPN_RELEASE", "development")})
     if method == "GET" and not path.startswith(("/api/", "/sub/")):
-        result = static_file(path, start)
-        if result is not None:
-            return result
+        return static_file(path, start) or response(start, "404 Not Found", {"error": "页面不存在"})
     if method == "POST":
         if environ.get("HTTP_ORIGIN") != base:
             return response(start, "403 Forbidden", {"error": "请求来源不匹配"})
@@ -221,6 +313,8 @@ def dispatch(environ, start):
             return response(start, "403 Forbidden", {"error": "请求校验失败，请重新登录"})
         if path == "/api/state" and method == "GET":
             return response(start, "200 OK", public_state(db, auth["csrf"]))
+        if path == "/api/usage" and method == "GET":
+            return response(start, "200 OK", subscription_usage())
         if path == "/api/reset" and method == "POST":
             if payload.get("confirm") is not True:
                 return response(start, "400 Bad Request", {"error": "请确认重置订阅链接"})
@@ -244,5 +338,6 @@ if __name__ == "__main__":
         class QuietHandler(WSGIRequestHandler):
             def log_message(self, *args):
                 pass
-        print(f"Preview: http://127.0.0.1:{args.port}", flush=True)
-        make_server("127.0.0.1", args.port, application, handler_class=QuietHandler).serve_forever()
+        with make_server("127.0.0.1", args.port, application, handler_class=QuietHandler) as server:
+            print(f"Preview: http://127.0.0.1:{server.server_port}", flush=True)
+            server.serve_forever()
