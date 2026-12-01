@@ -10,6 +10,18 @@
 
 # production
 /build
+/.release
+
+# Private server state and credentials
+**/runtime/
+**/__pycache__/
+*.pyc
+.env
+*.env
+*.sqlite*
+*.pem
+*.key
+credentials.json
 
 # misc
 .DS_Store

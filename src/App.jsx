@@ -1,34 +1,36 @@
-import { Outlet, useLocation, useNavigate } from 'react-router';
-import { routes } from '@/routes/index';
-import { useState, useLayoutEffect } from 'react';
-
-import './App.scss'
+import { Outlet, useLocation, useNavigate } from "react-router-dom";
+import { demoNavigation } from "@/routes/index";
 
 export default function App() {
-  const [url, setUrl] = useState('/');
   const navigate = useNavigate();
   const loc = useLocation();
   const goPath = (path) => {
     navigate(path);
-    setUrl(path);
-  }
-
-  useLayoutEffect(() => {
-    let pathUrl = loc.pathname;
-    console.log(loc.pathname);
-    if (loc.pathname === '/') {
-      pathUrl = routes[0].children[0].path;
-    }
-    setUrl(pathUrl);
-  }, [loc]);
-  return <div className='App'>
-    <div className='App-nav'>
-      {
-        routes[0].children.map((item) => {
-          return <div className={item.path === url ? 'action' : ''} key={item.path} onClick={() => goPath(item.path)}>{item.name}</div>
-        })
-      }
+  };
+  return (
+    <div className="App">
+      <nav
+        className="mb-5 flex flex-wrap gap-3 border-b p-4"
+        aria-label="原有示例"
+      >
+        {demoNavigation.map((item) => {
+          return (
+            <button
+              type="button"
+              className={
+                item.path === loc.pathname
+                  ? "text-indigo-600"
+                  : "text-slate-700"
+              }
+              key={item.path}
+              onClick={() => goPath(item.path)}
+            >
+              {item.name}
+            </button>
+          );
+        })}
+      </nav>
+      <Outlet />
     </div>
-    <Outlet />
-  </div>
-};
+  );
+}

@@ -1,39 +1,43 @@
-import { createBrowserRouter } from "react-router-dom";
-import Context from "@/components/Context"; // context学习
-import ImageList from "@/components/ImageList"; // 图片列表
-import App from "@/App";
-import Text3D from "@/components/Text3D";
-import Regular from "@/components/Regular";
+import { lazy, Suspense } from "react";
+import { createBrowserRouter, Navigate } from "react-router-dom";
+import Console from "@/console/Console";
+
+const App = lazy(() => import("@/App"));
+const Context = lazy(() => import("@/components/Context"));
+const ImageList = lazy(() => import("@/components/ImageList"));
+const Text3D = lazy(() => import("@/components/Text3D"));
+const Regular = lazy(() => import("@/components/Regular"));
+const example = (element) => (
+  <Suspense fallback={<p>正在载入示例…</p>}>{element}</Suspense>
+);
+
+export const demoNavigation = [
+  { path: "/examples", name: "context学习" },
+  { path: "/examples/imageList", name: "图片列表" },
+  { path: "/examples/text3D", name: "text3D" },
+  { path: "/examples/regular", name: "正则表达式" },
+];
 
 export const routes = [
+  { path: "/", element: <Console /> },
+  { path: "/login", element: <Console /> },
+  { path: "/subscription", element: <Console /> },
   {
-    path: "/",
-    element: <App />,
+    path: "/imageList",
+    element: <Navigate to="/examples/imageList" replace />,
+  },
+  { path: "/text3D", element: <Navigate to="/examples/text3D" replace /> },
+  { path: "/regular", element: <Navigate to="/examples/regular" replace /> },
+  {
+    path: "/examples",
+    element: example(<App />),
     children: [
-      {
-        path: "/",
-        name: 'context学习',
-        element: <Context />,
-      },
-      {
-        path: "/imageList",
-        name: '图片列表',
-        element: <ImageList />,
-      },
-      {
-        path: "/text3D",
-        name: 'text3D',
-        element: <Text3D />,
-      },
-      {
-        path: '/regular', 
-        name: '正则表达式', 
-        element: <Regular />,
-      }
-    ]
+      { index: true, element: example(<Context />) },
+      { path: "imageList", element: example(<ImageList />) },
+      { path: "text3D", element: example(<Text3D />) },
+      { path: "regular", element: example(<Regular />) },
+    ],
   },
 ];
 
-const router = createBrowserRouter(routes)
-
-export default router;
+export default createBrowserRouter(routes);

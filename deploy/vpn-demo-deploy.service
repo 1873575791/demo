@@ -1,0 +1,16 @@
+[Unit]
+Description=Install a tested demo VPN console release
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/vpn-demo/sync_release.py
+TimeoutStartSec=180
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vpn-demo-deploy /opt/vpn-console /etc/vpn-demo-deploy
+

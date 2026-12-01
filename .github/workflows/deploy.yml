@@ -1,0 +1,70 @@
+name: Test, build and publish VPN console
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vpn-console-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Test backend authentication and migration
+        run: python3 -m unittest discover -s backend/tests -v
+      - name: Install locked frontend dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test login form
+        env:
+          CI: "true"
+        run: npm test -- --watchAll=false --runInBand
+      - name: Build frontend
+        env:
+          GENERATE_SOURCEMAP: "false"
+          # Existing example pages have lint warnings; compilation errors still fail.
+          CI: "false"
+        run: npm run build
+      - name: Package immutable deployment files
+        run: python3 deploy/package_release.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: vpn-console-release
+          path: .release/
+          retention-days: 7
+          include-hidden-files: false
+
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: vpn-console-release
+          path: .release/
+      - name: Publish successful build for server pickup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash deploy/publish_release.sh
