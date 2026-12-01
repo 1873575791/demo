@@ -1,0 +1,1 @@
+"use strict";(self.webpackChunkdemo=self.webpackChunkdemo||[]).push([[708],{7708:(e,s,t)=>{t.r(s),t.d(s,{default:()=>c});var a=t(4414);function c(){return(0,a.jsx)("div",{className:"text3D",children:(0,a.jsx)("div",{className:"text",children:"DARKNESS"})})}}}]);
