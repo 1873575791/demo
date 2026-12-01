@@ -7,7 +7,7 @@ import shutil
 import subprocess
 
 root = Path(__file__).resolve().parents[1]
-target = root / ".release"
+target = root / "release-package"
 if target.exists():
     shutil.rmtree(target)
 target.mkdir(exist_ok=True)

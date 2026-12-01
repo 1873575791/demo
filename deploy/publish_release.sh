@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-test -s .release/web/index.html
-test -s .release/backend/server.py
+test -s release-package/web/index.html
+test -s release-package/backend/server.py
 remote="${GITHUB_SERVER_URL:?}/${GITHUB_REPOSITORY:?}.git"
 stage=$(mktemp -d "${RUNNER_TEMP:-/tmp}/vpn-release.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
@@ -22,7 +22,7 @@ if [[ "$refs" == *refs/heads/production-release* ]]; then
   git -C "$stage" fetch --depth=1 --no-tags "$remote" refs/heads/production-release
   git -C "$stage" reset --soft FETCH_HEAD
 fi
-cp -R .release/. "$stage/"
+cp -R release-package/. "$stage/"
 git -C "$stage" add --all
 git -C "$stage" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qm "Deploy $GITHUB_SHA"
 git -C "$stage" push "$remote" HEAD:refs/heads/production-release
