@@ -17,20 +17,14 @@ const input =
 
 function Mark() {
   return (
-    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" className="h-7 w-7">
-      <path
-        d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Z"
-        stroke="currentColor"
-        strokeWidth="1.7"
-      />
-      <path
-        d="m8.5 12 2.3 2.3 4.8-5"
-        stroke="currentColor"
-        strokeWidth="1.7"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
+    <img
+      src="/static/brand/zml-symbol-v1.png"
+      alt=""
+      aria-hidden="true"
+      width="64"
+      height="64"
+      className="h-16 w-16 object-contain"
+    />
   );
 }
 
@@ -64,7 +58,7 @@ export function Login({ onLogin, notify }) {
       className="mx-auto w-full max-w-md rounded-3xl border border-slate-200 bg-white p-6 shadow-xl shadow-slate-200/40 sm:p-9"
       aria-labelledby="login-title"
     >
-      <span className="mb-6 flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
+      <span className="mb-6 block h-16 w-16">
         <Mark />
       </span>
       <h1
@@ -388,12 +382,13 @@ export default function Console() {
     <div className="min-h-screen bg-slate-50 text-slate-900">
       <header className="border-b border-slate-200 bg-white">
         <div className="mx-auto flex min-h-[80px] max-w-6xl items-center justify-between gap-3 px-5 sm:px-8">
-          <span className="flex items-center gap-3 font-bold tracking-tight">
-            <span className="text-indigo-600">
-              <Mark />
-            </span>
-            <span className="text-xl">zml-proxy</span>
-          </span>
+          <img
+            src="/static/brand/zml-symbol-v1.png"
+            alt="zml-proxy"
+            width="64"
+            height="64"
+            className="h-16 w-16 shrink-0 object-contain"
+          />
           <span className="text-sm text-slate-500">
             {session ? "管理员" : "订阅管理台"}
           </span>
