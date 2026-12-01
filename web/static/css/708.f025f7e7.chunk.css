@@ -1,0 +1,1 @@
+.text3D{background:#aaa;height:80vh;width:100vw}.text{color:#fff;font-size:100px;font-weight:700;left:25%;position:absolute;top:10%;z-index:1}.text:after{color:#000;content:"DARKNESS";filter:blur(5px);left:0;-webkit-mask:linear-gradient(#0000,#000);position:absolute;transform:skew(50deg) scaleY(.5) translate(-53px,38px);z-index:-1}
