@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import Console from "./Console";
 import { prepareAvatar } from "./avatar";
@@ -61,6 +61,13 @@ function pushSnapshot(socket, snapshot) {
   act(() => socket.onmessage({ data: JSON.stringify(snapshot) }));
 }
 
+// The socket opens in a passive effect after the page commits; wait for it
+// instead of assuming it exists as soon as the heading is visible.
+async function socketAt(index) {
+  await waitFor(() => expect(sockets[index]).toBeDefined());
+  return sockets[index];
+}
+
 test("protects direct Markdown entry and returns there after login", async () => {
   global.fetch = jest
     .fn()
@@ -99,14 +106,14 @@ test("navigates between Markdown and the existing subscription dashboard", async
   open("/subscription");
   await screen.findByRole("heading", { name: "专属订阅链接" });
   expect(global.fetch).toHaveBeenCalledWith("/api/subscription", expect.objectContaining({ method: "GET" }));
-  pushSnapshot(sockets[0], { sources: [], devices: [] });
+  pushSnapshot(await socketAt(0), { sources: [], devices: [] });
   expect(screen.getByText("服务端尚未接入节点统计。")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("link", { name: "Markdown 预览" }));
   await screen.findByRole("heading", { name: "Markdown 预览工作区" });
   expect(sockets[0].close).toHaveBeenCalled();
   fireEvent.click(screen.getByRole("link", { name: "订阅管理" }));
   await screen.findByRole("heading", { name: "专属订阅链接" });
-  pushSnapshot(sockets[1], { sources: [], devices: [] });
+  pushSnapshot(await socketAt(1), { sources: [], devices: [] });
   expect(screen.getByText("服务端尚未接入节点统计。")).toBeInTheDocument();
 });
 
@@ -148,7 +155,7 @@ test("opens the admin chat after signing in and receives live messages without d
     await screen.findByRole("heading", { name: "管理员聊天室" });
     expect(screen.getByRole("link", { name: "聊天室" })).toHaveAttribute("aria-current", "page");
     const log = screen.getByRole("log", { name: "聊天消息" });
-    const socket = sockets[0];
+    const socket = await socketAt(0);
     expect(socket.url.href).toBe("ws://localhost/api/chat/ws");
     pushSnapshot(socket, { messages: [recent], hasMore: true });
     await within(log).findByText(recent.text);
@@ -270,7 +277,7 @@ test("updates usage and the open device table from WebSocket snapshots", async (
   open("/subscription");
 
   const panel = await screen.findByRole("region", { name: "连接与流量" });
-  const socket = sockets[0];
+  const socket = await socketAt(0);
   expect(socket.url.href).toBe("ws://localhost/api/usage/ws");
   pushSnapshot(socket, usage);
   expect(within(panel).getByText("0 台客户端")).toBeInTheDocument();
