@@ -1,13 +1,14 @@
-export async function request(path, { data, csrf, signal } = {}) {
+export async function request(path, { data, file, csrf, signal } = {}) {
+  const body = file ?? JSON.stringify(data);
   const response = await fetch(path, {
-    method: data === undefined ? "GET" : "POST",
+    method: body === undefined ? "GET" : "POST",
     credentials: "same-origin",
     signal,
     headers: {
-      ...(data === undefined ? {} : { "Content-Type": "application/json" }),
+      ...(body === undefined ? {} : { "Content-Type": file?.type ?? "application/json" }),
       ...(csrf ? { "X-CSRF-Token": csrf } : {}),
     },
-    body: data === undefined ? undefined : JSON.stringify(data),
+    body,
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {

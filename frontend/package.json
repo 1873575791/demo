@@ -159,5 +159,5 @@
       "react-app"
     ]
   },
-  "proxy": "https://zmlproxy.icu"
+  "proxy": "http://127.0.0.1:8765"
 }

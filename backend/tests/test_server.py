@@ -3,15 +3,25 @@ import io
 import json
 import os
 import sqlite3
+import struct
 import subprocess
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("console_server", Path(__file__).parents[1] / "server.py")
 server = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server)
+
+
+def png_pixel(color):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\x00" + color)) + chunk(b"IEND", b""))
 
 
 class ConsoleTests(unittest.TestCase):
@@ -42,10 +52,11 @@ class ConsoleTests(unittest.TestCase):
         self.env.stop()
         self.temp.cleanup()
 
-    def call(self, path, method="GET", data=None, origin="https://console.example", csrf=None, cookie=None, raw=None):
+    def call(self, path, method="GET", data=None, origin="https://console.example", csrf=None, cookie=None,
+             raw=None, content_type="application/json"):
         body = raw if raw is not None else json.dumps(data or {}).encode()
         env = {"PATH_INFO": path, "REQUEST_METHOD": method, "CONTENT_LENGTH": str(len(body)),
-               "CONTENT_TYPE": "application/json", "wsgi.input": io.BytesIO(body),
+               "CONTENT_TYPE": content_type, "wsgi.input": io.BytesIO(body),
                "HTTP_ORIGIN": origin, "REMOTE_ADDR": "127.0.0.1", "HTTP_COOKIE": self.cookie if cookie is None else cookie}
         if csrf:
             env["HTTP_X_CSRF_TOKEN"] = csrf
@@ -62,11 +73,15 @@ class ConsoleTests(unittest.TestCase):
         return json.loads(r["body"])
 
     def test_login_sets_protected_cookie_and_survives_refresh(self):
-        state = self.login()
-        self.assertIn("csrf", state)
-        r = self.call("/api/state")
-        self.assertEqual(r["status"], 200)
-        self.assertEqual(json.loads(r["body"])["subscriptionUrl"], state["subscriptionUrl"])
+        for path in ("/api/user", "/api/subscription"):
+            self.assertEqual(self.call(path)["status"], 401)
+        profile = self.login()
+        self.assertEqual(set(profile), {"csrf", "username", "avatarUrl"})
+        self.assertEqual(json.loads(self.call("/api/user")["body"]), profile)
+        subscription = json.loads(self.call("/api/subscription")["body"])
+        self.assertIn("subscriptionUrl", subscription)
+        self.assertTrue({"username", "csrf", "avatarUrl"}.isdisjoint(subscription))
+        self.assertEqual(json.loads(self.call("/api/state")["body"]), subscription)
 
     def test_cookie_security_flags(self):
         r = self.call("/api/session", "POST", {"username": server.ADMIN_USERNAME, "password": self.password})
@@ -86,16 +101,50 @@ class ConsoleTests(unittest.TestCase):
         second = json.loads(result["body"])
         second_cookie = result["headers"]["Set-Cookie"].split(";")[0]
         self.assertEqual(second["username"], name)
-        self.assertEqual(second["subscriptionUrl"], primary["subscriptionUrl"])
-        self.assertEqual(self.call("/api/state", cookie=primary_cookie)["status"], 200)
-        state = self.call("/api/state", cookie=second_cookie)
-        self.assertEqual(json.loads(state["body"])["username"], name)
+        self.assertEqual(self.call("/api/subscription", cookie=primary_cookie)["body"],
+                         self.call("/api/subscription", cookie=second_cookie)["body"])
+        profile = self.call("/api/user", cookie=second_cookie)
+        self.assertEqual(json.loads(profile["body"])["username"], name)
         self.assertEqual(self.call("/api/logout", "POST", {}, csrf=primary["csrf"], cookie=second_cookie)["status"], 403)
         accounts.write_text(json.dumps({name: server.hash_password("rotated-fixture-password")}))
         self.assertEqual(self.call("/api/state", cookie=second_cookie)["status"], 401)
         self.assertEqual(self.call("/api/state", cookie=primary_cookie)["status"], 200)
         accounts.unlink()
         self.assertEqual(self.call("/api/session", "POST", {"username": name, "password": password})["status"], 401)
+
+    def test_avatar_replacement_is_persistent_and_scoped_to_the_signed_in_admin(self):
+        path = "/api/user/avatar"
+        first_image, replacement = png_pixel(b"\xaa\xbb\xcc"), png_pixel(b"\x11\x22\x33")
+        self.assertEqual(self.call(path)["status"], 401)
+        self.assertEqual(self.call(path, "POST", raw=first_image, content_type="image/png")["status"], 401)
+        primary = self.login()
+        self.assertIsNone(primary["avatarUrl"])
+        self.assertEqual(self.call(path)["status"], 404)
+        upload = {"csrf": primary["csrf"], "content_type": "image/png"}
+        self.assertEqual(self.call(path, "POST", raw=first_image, content_type="image/png")["status"], 403)
+        self.assertEqual(self.call(path, "POST", raw=first_image, origin="https://other.example", **upload)["status"], 403)
+        self.assertEqual(self.call(path, "POST", raw=b"invalid image", **upload)["status"], 400)
+        self.assertEqual(self.call(path, "POST", raw=b"x" * (server.MAX_AVATAR_BYTES + 1), **upload)["status"], 413)
+
+        created = json.loads(self.call(path, "POST", raw=first_image, **upload)["body"])
+        updated = json.loads(self.call(path, "POST", raw=replacement, **upload)["body"])
+        self.assertNotEqual(created["avatarUrl"], updated["avatarUrl"])
+        self.assertEqual(self.call(path)["headers"]["Content-Type"], "image/png")
+        self.assertEqual(self.call(path)["body"], replacement)
+        server.initialize()
+        self.assertEqual(self.login()["avatarUrl"], updated["avatarUrl"])
+
+        name = "18000000001"
+        (self.root / "runtime" / "admin-accounts.json").write_text(json.dumps({name: self.encoded}))
+        result = self.call("/api/session", "POST", {"username": name, "password": self.password})
+        second = json.loads(result["body"])
+        second_cookie = result["headers"]["Set-Cookie"].split(";")[0]
+        self.assertIsNone(second["avatarUrl"])
+        self.assertEqual(self.call(path, cookie=second_cookie)["status"], 404)
+        self.assertEqual(self.call(path, "POST", raw=first_image, cookie=second_cookie,
+                                   csrf=second["csrf"], content_type="image/png")["status"], 200)
+        self.assertEqual(self.call(path, cookie=second_cookie)["body"], first_image)
+        self.assertEqual(self.call(path)["body"], replacement)
 
     def test_additional_accounts_cannot_override_primary(self):
         accounts = self.root / "runtime" / "admin-accounts.json"
@@ -170,11 +219,14 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call("/api/reset", "POST", {}, csrf=state["csrf"])["status"], 400)
 
     def test_reset_revokes_only_old_subscription_url(self):
-        state = self.login()
+        profile = self.login()
+        state = json.loads(self.call("/api/subscription")["body"])
         old = state["subscriptionUrl"].removeprefix("https://console.example")
         self.assertEqual(self.call(old)["status"], 200)
-        r = self.call("/api/reset", "POST", {"confirm": True}, csrf=state["csrf"])
+        r = self.call("/api/reset", "POST", {"confirm": True}, csrf=profile["csrf"])
         new = json.loads(r["body"])
+        self.assertEqual(set(new), set(state))
+        self.assertEqual(json.loads(self.call("/api/user")["body"]), profile)
         self.assertEqual(new["version"], state["version"] + 1)
         self.assertEqual(self.call(old)["status"], 404)
         current = new["subscriptionUrl"].removeprefix("https://console.example")

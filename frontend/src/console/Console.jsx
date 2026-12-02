@@ -1,7 +1,8 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import Brand from "../Brand";
 import { request } from "./api";
+import { avatarTypes, prepareAvatar } from "./avatar";
 import SubscriptionUsage from "./SubscriptionUsage";
 
 const MarkdownViewer = lazy(() => import("./MarkdownViewer"));
@@ -109,12 +110,29 @@ export function Login({ onLogin, notify }) {
   );
 }
 
-function Dashboard({ session, setSession, notify, pending, setPending }) {
+function Dashboard({ csrf, onSessionExpired, notify, pending, setPending }) {
+  const [subscription, setSubscription] = useState(null);
+  const [loadError, setLoadError] = useState("");
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [revealed, setRevealed] = useState(false);
   const [resetError, setResetError] = useState("");
   const dialog = useRef(null);
   const link = useRef(null);
   const [selectLink, setSelectLink] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    request("/api/subscription", { signal: controller.signal })
+      .then((value) => {
+        if (!controller.signal.aborted) setSubscription(value);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        if (error.status === 401) onSessionExpired();
+        else setLoadError(error.message);
+      });
+    return () => controller.abort();
+  }, [loadAttempt, onSessionExpired]);
+
   useEffect(() => {
     if (selectLink) {
       link.current?.focus();
@@ -124,7 +142,7 @@ function Dashboard({ session, setSession, notify, pending, setPending }) {
   }, [selectLink]);
   async function copy() {
     try {
-      await navigator.clipboard.writeText(session.subscriptionUrl);
+      await navigator.clipboard.writeText(subscription.subscriptionUrl);
       notify({ text: "订阅链接已复制。" });
     } catch {
       setRevealed(true);
@@ -140,20 +158,38 @@ function Dashboard({ session, setSession, notify, pending, setPending }) {
     try {
       const value = await request("/api/reset", {
         data: { confirm: true },
-        csrf: session.csrf,
+        csrf,
       });
-      setSession(value);
+      setSubscription(value);
       setRevealed(false);
       dialog.current?.close();
       notify({ text: "订阅链接已重置，请将新链接更新到 Clash Verge。" });
     } catch (error) {
-      if (error.status === 401) {
-        setSession(null);
-        notify({ text: "登录已过期，请重新登录。", error: true });
-      } else setResetError(error.message);
+      if (error.status === 401) onSessionExpired();
+      else setResetError(error.message);
     } finally {
       setPending(null);
     }
+  }
+  if (loadError) {
+    return (
+      <div className="ui-panel ui-state">
+        <p role="alert">{loadError}</p>
+        <button
+          type="button"
+          className={`${secondary} mt-5`}
+          onClick={() => {
+            setLoadError("");
+            setLoadAttempt((attempt) => attempt + 1);
+          }}
+        >
+          重新加载订阅
+        </button>
+      </div>
+    );
+  }
+  if (!subscription) {
+    return <p role="status" className="ui-panel ui-state">正在加载订阅…</p>;
   }
   return (
     <div className="dashboard">
@@ -182,7 +218,7 @@ function Dashboard({ session, setSession, notify, pending, setPending }) {
                 readOnly
                 autoComplete="off"
                 type={revealed ? "text" : "password"}
-                value={session.subscriptionUrl}
+                value={subscription.subscriptionUrl}
                 aria-label="专属订阅链接"
                 aria-describedby="subscription-hint"
                 className="ui-input subscription-input font-mono"
@@ -229,23 +265,23 @@ function Dashboard({ session, setSession, notify, pending, setPending }) {
           <dl className="details-list">
             <div>
               <dt>服务端</dt>
-              <dd>{session.server}</dd>
+              <dd>{subscription.server}</dd>
             </div>
             <div>
               <dt>当前版本</dt>
-              <dd>v{session.version}</dd>
+              <dd>v{subscription.version}</dd>
             </div>
             <div>
               <dt>配置拉取</dt>
-              <dd>{session.downloads} 次</dd>
+              <dd>{subscription.downloads} 次</dd>
             </div>
             <div>
               <dt>最近拉取</dt>
-              <dd>{formatDate(session.lastDownload)}</dd>
+              <dd>{formatDate(subscription.lastDownload)}</dd>
             </div>
             <div>
               <dt>最近重置</dt>
-              <dd>{formatDate(session.updatedAt)}</dd>
+              <dd>{formatDate(subscription.updatedAt)}</dd>
             </div>
           </dl>
         </section>
@@ -316,21 +352,148 @@ function Dashboard({ session, setSession, notify, pending, setPending }) {
   );
 }
 
+function Avatar({ url }) {
+  const [failedUrl, setFailedUrl] = useState(null);
+
+  return url && url !== failedUrl ? (
+    <img className="site-avatar site-avatar-image" src={url} alt="" onError={() => setFailedUrl(url)} />
+  ) : (
+    <span className="site-avatar" aria-hidden="true" />
+  );
+}
+
+function AccountMenu({ profile, pending, onChangeAvatar, onLogout }) {
+  const [open, setOpen] = useState(false);
+  const [avatarFeedback, setAvatarFeedback] = useState(null);
+  const account = useRef(null);
+  const trigger = useRef(null);
+  const fileInput = useRef(null);
+  const panelId = useId();
+  const adminPhone = profile.username;
+  const maskedAdminPhone =
+    typeof adminPhone === "string" && /^\d{11}$/.test(adminPhone)
+      ? `${adminPhone.slice(0, 3)}****${adminPhone.slice(-4)}`
+      : null;
+
+  useEffect(() => {
+    if (!open) return;
+
+    function dismissOutside(event) {
+      if (!account.current?.contains(event.target)) setOpen(false);
+    }
+
+    function dismissOnEscape(event) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      setOpen(false);
+      trigger.current?.focus();
+    }
+
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("focusin", dismissOutside);
+    document.addEventListener("keydown", dismissOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("focusin", dismissOutside);
+      document.removeEventListener("keydown", dismissOnEscape);
+    };
+  }, [open]);
+
+  async function selectAvatar(event) {
+    const file = event.currentTarget.files[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+
+    setAvatarFeedback(null);
+    try {
+      await onChangeAvatar(file);
+      setAvatarFeedback({ text: "头像已更新。" });
+    } catch (error) {
+      setAvatarFeedback({ text: error.message, error: true });
+    }
+  }
+
+  return (
+    <div className="site-account" ref={account}>
+      <button
+        ref={trigger}
+        type="button"
+        className="site-account-trigger"
+        aria-label="管理员账号菜单"
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={() => setOpen(!open)}
+      >
+        <Avatar url={profile.avatarUrl} />
+      </button>
+      <div id={panelId} className="site-account-panel" hidden={!open}>
+        <div className="site-account-profile">
+          <Avatar url={profile.avatarUrl} />
+          <div>
+            <p className="site-account-name">管理员</p>
+            {maskedAdminPhone && (
+              <p className="site-admin-phone">{maskedAdminPhone}</p>
+            )}
+          </div>
+          <input
+            ref={fileInput}
+            type="file"
+            accept={avatarTypes.join(",")}
+            aria-label="选择头像图片"
+            onChange={selectAvatar}
+            hidden
+          />
+          <button
+            type="button"
+            className="site-avatar-change"
+            disabled={Boolean(pending)}
+            onClick={() => fileInput.current?.click()}
+          >
+            {pending === "avatar" ? "上传中…" : "更换头像"}
+          </button>
+        </div>
+        {avatarFeedback && (
+          <p
+            role={avatarFeedback.error ? "alert" : "status"}
+            className="site-avatar-feedback"
+          >
+            {avatarFeedback.text}
+          </p>
+        )}
+        <button
+          type="button"
+          disabled={Boolean(pending)}
+          onClick={onLogout}
+          className="site-logout"
+        >
+          退出登录
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function Console() {
-  const [session, setSession] = useState(undefined);
+  const [profile, setProfile] = useState(undefined);
   const [pending, setPending] = useState(null);
   const [notice, notify] = useState(null);
   const [failure, setFailure] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const isMarkdown = location.pathname === "/markdown";
+  const onSessionExpired = useCallback(() => {
+    setProfile(null);
+    notify({ text: "登录已过期，请重新登录。", error: true });
+  }, []);
+
   useEffect(() => {
     const controller = new AbortController();
-    request("/api/state", { signal: controller.signal })
-      .then(setSession)
+    request("/api/user", { signal: controller.signal })
+      .then((value) => {
+        if (!controller.signal.aborted) setProfile(value);
+      })
       .catch((error) => {
-        if (error.name === "AbortError") return;
-        if (error.status === 401) setSession(null);
+        if (controller.signal.aborted) return;
+        if (error.status === 401) setProfile(null);
         else {
           setFailure(true);
           notify({ text: error.message, error: true });
@@ -339,11 +502,11 @@ export default function Console() {
     return () => controller.abort();
   }, []);
   useEffect(() => {
-    if (session === undefined) return;
-    if (!session && location.pathname !== "/login") {
+    if (profile === undefined) return;
+    if (!profile && location.pathname !== "/login") {
       navigate("/login", { replace: true, state: { from: location.pathname } });
     } else if (
-      session &&
+      profile &&
       (location.pathname === "/" || location.pathname === "/login")
     ) {
       navigate(
@@ -351,21 +514,34 @@ export default function Console() {
         { replace: true },
       );
     }
-  }, [session, location.pathname, location.state, navigate]);
+  }, [profile, location.pathname, location.state, navigate]);
+
+  async function changeAvatar(file) {
+    if (pending) return;
+    setPending("avatar");
+    try {
+      const image = await prepareAvatar(file);
+      const updated = await request("/api/user/avatar", { file: image, csrf: profile.csrf });
+      setProfile((current) => (current?.csrf === profile.csrf ? updated : current));
+    } catch (error) {
+      if (error.status === 401) onSessionExpired();
+      throw error;
+    } finally {
+      setPending(null);
+    }
+  }
 
   async function logout() {
     if (pending) return;
     setPending("logout");
     notify(null);
     try {
-      await request("/api/logout", { data: {}, csrf: session.csrf });
-      setSession(null);
+      await request("/api/logout", { data: {}, csrf: profile.csrf });
+      setProfile(null);
       notify({ text: "已退出登录。" });
     } catch (error) {
-      if (error.status === 401) {
-        setSession(null);
-        notify({ text: "登录已过期，请重新登录。", error: true });
-      } else notify({ text: error.message, error: true });
+      if (error.status === 401) onSessionExpired();
+      else notify({ text: error.message, error: true });
     } finally {
       setPending(null);
     }
@@ -375,10 +551,10 @@ export default function Console() {
     <div className="site-shell">
       <header className="site-header">
         <div
-          className={`ui-container site-header-inner${session ? " site-header-signed-in" : ""}`}
+          className={`ui-container site-header-inner${profile ? " site-header-signed-in" : ""}`}
         >
           <Brand />
-          {session ? (
+          {profile ? (
             <nav aria-label="平台导航" className="site-navigation">
               <div className="site-tabs">
                 {[
@@ -395,20 +571,18 @@ export default function Console() {
                   </NavLink>
                 ))}
               </div>
-              <button
-                type="button"
-                disabled={Boolean(pending)}
-                onClick={logout}
-                className={`${secondary} site-logout`}
-              >
-                退出登录
-              </button>
+              <AccountMenu
+                profile={profile}
+                pending={pending}
+                onChangeAvatar={changeAvatar}
+                onLogout={logout}
+              />
             </nav>
           ) : null}
         </div>
       </header>
       <main
-        className={`ui-container site-main${session === null ? " site-main-login" : ""}`}
+        className={`ui-container site-main${profile === null ? " site-main-login" : ""}`}
       >
         {notice ? (
           <p
@@ -429,11 +603,11 @@ export default function Console() {
               重新连接
             </button>
           </div>
-        ) : session === undefined ? (
+        ) : profile === undefined ? (
           <p role="status" className="ui-panel ui-state">
             正在连接管理台…
           </p>
-        ) : session && isMarkdown ? (
+        ) : profile && isMarkdown ? (
           <Suspense
             fallback={
               <p role="status" className="ui-panel ui-state">
@@ -443,17 +617,17 @@ export default function Console() {
           >
             <MarkdownViewer />
           </Suspense>
-        ) : session ? (
+        ) : profile && location.pathname === "/subscription" ? (
           <Dashboard
-            session={session}
-            setSession={setSession}
+            csrf={profile.csrf}
+            onSessionExpired={onSessionExpired}
             notify={notify}
             pending={pending}
             setPending={setPending}
           />
-        ) : (
-          <Login onLogin={setSession} notify={notify} />
-        )}
+        ) : profile === null ? (
+          <Login onLogin={setProfile} notify={notify} />
+        ) : null}
       </main>
       <footer className="ui-container site-footer">
         <span>zml-proxy</span>

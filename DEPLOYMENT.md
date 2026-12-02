@@ -4,7 +4,7 @@ The login and subscription pages are part of this demo project. Existing example
 
 ## Local development
 
-Start the [frontend](frontend/README.md) by itself to use the hosted API. Start the [backend](backend/README.md) separately when developing API changes.
+Start the [local backend](backend/README.md) separately, then run the [frontend](frontend/README.md). Set `API_PROXY_TARGET=https://zmlproxy.icu` when using the hosted API.
 
 ```sh
 cd frontend

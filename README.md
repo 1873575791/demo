@@ -2,7 +2,7 @@
 
 React demos and a private VPN subscription console. The frontend and API run as separate projects in this repository.
 
-- [Frontend](frontend/README.md) runs on `http://localhost:3000` and connects to the hosted API by default.
+- [Frontend](frontend/README.md) runs on `http://localhost:3000` and connects to the local API by default.
 - [Backend](backend/README.md) provides the Python API and can run independently on port `8765`.
 
 - `/login`: administrator account/password login.
