@@ -8,6 +8,7 @@ import mimetypes
 import os
 import secrets
 import sqlite3
+import struct
 import subprocess
 import time
 from contextlib import contextmanager
@@ -170,24 +171,51 @@ def user_profile(db, csrf, username):
     }
 
 
+def avatar_dimensions(image, content_type):
+    if content_type == "image/png":
+        if (len(image) >= 45 and image.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+                and image.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")):
+            return struct.unpack_from(">II", image, 16)
+        return ()
+
+    if not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9"):
+        return ()
+    offset = 2
+    while offset + 4 <= len(image) and image[offset] == 0xff:
+        marker = image[offset + 1]
+        if marker == 0xff:
+            offset += 1
+            continue
+        if marker in (0xda, 0xd9):
+            break
+        length = struct.unpack_from(">H", image, offset + 2)[0]
+        if length < 2 or offset + 2 + length > len(image):
+            break
+        # The JPEG frame header carries the height and width before the scan data.
+        if marker in (0xc0, 0xc1, 0xc2) and length >= 8:
+            return struct.unpack_from(">HH", image, offset + 5)
+        offset += 2 + length
+    return ()
+
+
 def avatar_response(environ, start, db, auth):
     username = auth["username"]
     if environ["REQUEST_METHOD"] == "GET":
         avatar = db.execute("SELECT image FROM admin_avatars WHERE username=?", (username,)).fetchone()
         if avatar is None:
             return response(start, "404 Not Found", {"error": "尚未设置头像"})
-        return response(start, "200 OK", avatar["image"], "image/png")
+        image = avatar["image"]
+        return response(start, "200 OK", image, "image/jpeg" if image.startswith(b"\xff\xd8") else "image/png")
 
     length = int(environ.get("CONTENT_LENGTH") or "0")
     if length > MAX_AVATAR_BYTES:
         return response(start, "413 Payload Too Large", {"error": "头像文件超过大小限制"})
-    if environ.get("CONTENT_TYPE") != "image/png" or length < 45:
+    content_type = environ.get("CONTENT_TYPE")
+    if content_type not in ("image/png", "image/jpeg") or length < 1:
         return response(start, "400 Bad Request", {"error": "请选择有效的头像图片"})
     image = environ["wsgi.input"].read(length)
-    if (len(image) != length or not image.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
-            or not image.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")
-            or not all(0 < int.from_bytes(image[offset:offset + 4], "big") <= MAX_AVATAR_SIZE
-                       for offset in (16, 20))):
+    dimensions = avatar_dimensions(image, content_type)
+    if len(image) != length or not dimensions or not all(0 < side <= MAX_AVATAR_SIZE for side in dimensions):
         return response(start, "400 Bad Request", {"error": "请选择有效的头像图片"})
     db.execute("""INSERT INTO admin_avatars(username, image, version) VALUES(?,?,?)
         ON CONFLICT(username) DO UPDATE SET image=excluded.image, version=excluded.version""",

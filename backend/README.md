@@ -12,6 +12,6 @@ The API listens on `127.0.0.1:8765`. `GET /healthz` returns readiness. The origi
 
 - `GET /api/user` returns the signed-in administrator's username, avatar URL, and CSRF token. `POST /api/session` returns the same profile on successful sign-in.
 - `GET /api/subscription` returns the VPN subscription link and metadata. `GET /api/state` is an alias. `POST /api/reset` returns the updated subscription after resetting its link.
-- `POST /api/user/avatar` accepts a PNG body up to 512 KiB and 256 × 256 pixels using the session's CSRF token. It replaces the signed-in administrator's avatar and returns their updated profile. Avatar URLs require a valid session and serve the current account's image.
+- `POST /api/user/avatar` accepts PNG and JPEG bodies up to 512 KiB and 256 × 256 pixels using the session's CSRF token. The web client encodes uploads to at most 4 KiB for the production proxy. The endpoint replaces the signed-in administrator's avatar and returns their updated profile. Avatar URLs require a valid session and serve the current account's image.
 
 To connect the frontend, follow its [API target instructions](../frontend/README.md). Run backend tests with `python3 -m unittest discover -s tests -v`. The WSGI entry point for deployment is `server:application`.

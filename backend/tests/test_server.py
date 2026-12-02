@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import io
 import json
@@ -114,7 +115,12 @@ class ConsoleTests(unittest.TestCase):
 
     def test_avatar_replacement_is_persistent_and_scoped_to_the_signed_in_admin(self):
         path = "/api/user/avatar"
-        first_image, replacement = png_pixel(b"\xaa\xbb\xcc"), png_pixel(b"\x11\x22\x33")
+        first_image = png_pixel(b"\xaa\xbb\xcc")
+        replacement = base64.b64decode(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJ"
+            "C4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAA"
+            "AP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z"
+        )
         self.assertEqual(self.call(path)["status"], 401)
         self.assertEqual(self.call(path, "POST", raw=first_image, content_type="image/png")["status"], 401)
         primary = self.login()
@@ -125,11 +131,17 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call(path, "POST", raw=first_image, origin="https://other.example", **upload)["status"], 403)
         self.assertEqual(self.call(path, "POST", raw=b"invalid image", **upload)["status"], 400)
         self.assertEqual(self.call(path, "POST", raw=b"x" * (server.MAX_AVATAR_BYTES + 1), **upload)["status"], 413)
+        self.assertEqual(self.call(path, "POST", raw=replacement, **upload)["status"], 400)
+        oversized = bytearray(replacement)
+        struct.pack_into(">H", oversized, oversized.index(b"\xff\xc0") + 7, server.MAX_AVATAR_SIZE + 1)
+        jpeg_upload = {"csrf": primary["csrf"], "content_type": "image/jpeg"}
+        self.assertEqual(self.call(path, "POST", raw=oversized, **jpeg_upload)["status"], 400)
 
         created = json.loads(self.call(path, "POST", raw=first_image, **upload)["body"])
-        updated = json.loads(self.call(path, "POST", raw=replacement, **upload)["body"])
-        self.assertNotEqual(created["avatarUrl"], updated["avatarUrl"])
         self.assertEqual(self.call(path)["headers"]["Content-Type"], "image/png")
+        updated = json.loads(self.call(path, "POST", raw=replacement, **jpeg_upload)["body"])
+        self.assertNotEqual(created["avatarUrl"], updated["avatarUrl"])
+        self.assertEqual(self.call(path)["headers"]["Content-Type"], "image/jpeg")
         self.assertEqual(self.call(path)["body"], replacement)
         server.initialize()
         self.assertEqual(self.login()["avatarUrl"], updated["avatarUrl"])

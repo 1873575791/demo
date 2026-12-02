@@ -1,5 +1,7 @@
 export const avatarTypes = ["image/jpeg", "image/png", "image/webp"];
 
+const maxUploadBytes = 4 * 1024; // Request-body budget for the production proxy.
+
 export async function prepareAvatar(file) {
   if (!avatarTypes.includes(file.type)) {
     throw new Error("请选择 JPG、PNG 或 WebP 图片。");
@@ -13,20 +15,43 @@ export async function prepareAvatar(file) {
   });
   const canvas = document.createElement("canvas");
   const side = Math.min(bitmap.width, bitmap.height);
-  canvas.width = canvas.height = Math.min(side, 256);
-  try {
-    canvas.getContext("2d").drawImage(
+  const context = canvas.getContext("2d");
+  const encode = (type, quality) =>
+    new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+
+  function draw(maxSize, opaque = false) {
+    const size = Math.min(side, maxSize);
+    canvas.width = canvas.height = size;
+    if (opaque) {
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, size, size);
+    }
+    context.drawImage(
       bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2,
-      side, side, 0, 0, canvas.width, canvas.height,
+      side, side, 0, 0, size, size,
     );
+  }
+
+  try {
+    if (context) {
+      draw(256);
+      const png = await encode("image/png");
+      if (png && png.size <= maxUploadBytes) return png;
+
+      for (const size of [160, 128, 96, 64, 32]) {
+        draw(size, true);
+        for (const quality of [0.82, 0.65]) {
+          const jpeg = await encode("image/jpeg", quality);
+          if (jpeg?.type === "image/jpeg" && jpeg.size <= maxUploadBytes) return jpeg;
+        }
+      }
+
+      draw(24);
+      const fallback = await encode("image/png");
+      if (fallback && fallback.size <= maxUploadBytes) return fallback;
+    }
+    throw new Error("无法生成符合上传大小限制的头像，请重新选择图片。");
   } finally {
     bitmap.close();
   }
-
-  return new Promise((resolve, reject) => {
-    canvas.toBlob((image) => {
-      if (image) resolve(image);
-      else reject(new Error("无法生成头像，请重新选择图片。"));
-    }, "image/png");
-  });
 }
