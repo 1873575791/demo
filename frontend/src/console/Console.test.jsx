@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import Console from "./Console";
 import { prepareAvatar } from "./avatar";
@@ -14,7 +14,7 @@ function open(path) {
   render(
     <MemoryRouter initialEntries={[path]}>
       <Routes>
-        {["/login", "/subscription", "/markdown"].map((route) => (
+        {["/login", "/subscription", "/markdown", "/chat"].map((route) => (
           <Route key={route} path={route} element={<Console />} />
         ))}
       </Routes>
@@ -35,12 +35,30 @@ const subscription = {
   downloads: 0,
 };
 
-function mockDashboard(usage = { sources: [] }) {
-  const responses = { "/api/user": profile, "/api/subscription": subscription, "/api/usage": usage };
+const browserSocket = global.WebSocket;
+let sockets;
+beforeEach(() => {
+  sockets = [];
+  global.WebSocket = class {
+    constructor(url) {
+      this.url = url;
+      this.close = jest.fn();
+      sockets.push(this);
+    }
+  };
+});
+afterEach(() => { global.WebSocket = browserSocket; });
+
+function mockDashboard() {
+  const responses = { "/api/user": profile, "/api/subscription": subscription };
   global.fetch = jest.fn(async (path) => ({
     ok: Boolean(responses[path]),
     json: async () => responses[path],
   }));
+}
+
+function pushSnapshot(socket, snapshot) {
+  act(() => socket.onmessage({ data: JSON.stringify(snapshot) }));
 }
 
 test("protects direct Markdown entry and returns there after login", async () => {
@@ -81,19 +99,99 @@ test("navigates between Markdown and the existing subscription dashboard", async
   open("/subscription");
   await screen.findByRole("heading", { name: "专属订阅链接" });
   expect(global.fetch).toHaveBeenCalledWith("/api/subscription", expect.objectContaining({ method: "GET" }));
-  await screen.findByText("服务端尚未接入节点统计。");
+  pushSnapshot(sockets[0], { sources: [], devices: [] });
+  expect(screen.getByText("服务端尚未接入节点统计。")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("link", { name: "Markdown 预览" }));
   await screen.findByRole("heading", { name: "Markdown 预览工作区" });
+  expect(sockets[0].close).toHaveBeenCalled();
   fireEvent.click(screen.getByRole("link", { name: "订阅管理" }));
   await screen.findByRole("heading", { name: "专属订阅链接" });
-  await screen.findByText("服务端尚未接入节点统计。");
+  pushSnapshot(sockets[1], { sources: [], devices: [] });
+  expect(screen.getByText("服务端尚未接入节点统计。")).toBeInTheDocument();
+});
+
+test("opens the admin chat after signing in and receives live messages without duplicates", async () => {
+  jest.useFakeTimers();
+  const browserCrypto = global.crypto;
+  global.crypto = { getRandomValues: (bytes) => bytes.fill(42) };
+  const path = "/api/chat/messages";
+  const earlier = { id: 1, sender: "180****0002", own: false, text: "早上好", sentAt: 1700000000 };
+  const recent = { ...earlier, id: 2, text: "今天的连接正常" };
+  const reply = { ...earlier, id: 3, own: true, text: "收到" };
+  const newest = { ...earlier, id: 4, text: "晚点再确认" };
+  const missed = { ...earlier, id: 5, text: "重连时收到的消息" };
+  const ok = (data) => ({ ok: true, json: async () => data });
+
+  let attempt;
+  global.fetch = jest.fn(async (url, { method, body }) => {
+    if (url === "/api/user") return { ok: false, status: 401, json: async () => ({}) };
+    if (url === "/api/session") return ok(profile);
+    if (url === path && method === "POST") {
+      if (!attempt) {
+        attempt = JSON.parse(body).clientId;
+        return { ok: false, status: 503, json: async () => ({ error: "发送失败，请重试" }) };
+      }
+      expect(JSON.parse(body)).toEqual({ text: "收到", clientId: attempt });
+      return ok(reply);
+    }
+    if (url === `${path}?before=2`) return ok({ messages: [earlier], hasMore: false });
+    if (url === `${path}?after=4`) return ok({ messages: [missed], hasMore: false });
+    return ok({ messages: [], hasMore: false });
+  });
+
+  try {
+    open("/chat");
+    await screen.findByRole("heading", { name: "登录订阅管理台" });
+    expect(global.fetch).not.toHaveBeenCalledWith(path, expect.anything());
+    fireEvent.change(screen.getByLabelText("登录密码"), { target: { value: "fixture-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "登录管理台" }));
+    await screen.findByRole("heading", { name: "管理员聊天室" });
+    expect(screen.getByRole("link", { name: "聊天室" })).toHaveAttribute("aria-current", "page");
+    const log = screen.getByRole("log", { name: "聊天消息" });
+    const socket = sockets[0];
+    expect(socket.url.href).toBe("ws://localhost/api/chat/ws");
+    pushSnapshot(socket, { messages: [recent], hasMore: true });
+    await within(log).findByText(recent.text);
+    expect(screen.getByRole("status")).toHaveTextContent("实时连接");
+    fireEvent.click(within(log).getByRole("button", { name: "加载更早消息" }));
+    await within(log).findByText(earlier.text);
+
+    const composer = screen.getByLabelText("消息");
+    const send = screen.getByRole("button", { name: "发送" });
+    fireEvent.change(composer, { target: { value: reply.text } });
+    fireEvent.click(send);
+    expect(await screen.findByRole("alert")).toHaveTextContent("发送失败，请重试");
+    expect(composer).toHaveValue(reply.text);
+    fireEvent.click(send);
+    await within(log).findByText(reply.text);
+    expect(composer).toHaveValue("");
+    expect(global.fetch).toHaveBeenCalledWith(path, expect.objectContaining({
+      method: "POST",
+      headers: expect.objectContaining({ "X-CSRF-Token": profile.csrf }),
+    }));
+    await act(async () => { jest.advanceTimersByTime(2000); });
+    expect(global.fetch).not.toHaveBeenCalledWith(expect.stringContaining("?after="), expect.anything());
+    pushSnapshot(socket, { messages: [reply, newest], hasMore: false });
+    expect(within(log).getByText(newest.text)).toBeInTheDocument();
+    expect(within(log).getAllByText(reply.text)).toHaveLength(1);
+
+    await act(async () => { socket.onclose({ code: 1006 }); });
+    expect(screen.getByRole("status")).toHaveTextContent("备用同步");
+    expect(within(log).getByText(missed.text)).toBeInTheDocument();
+    act(() => jest.advanceTimersByTime(1000));
+    expect(sockets[1].url.href).toBe("ws://localhost/api/chat/ws?after=5");
+    pushSnapshot(sockets[1], { messages: [], hasMore: false });
+    expect(screen.getByRole("status")).toHaveTextContent("实时连接");
+  } finally {
+    global.crypto = browserCrypto;
+    jest.useRealTimers();
+  }
 });
 
 test("dismisses the account menu with Escape or a click outside", async () => {
   mockDashboard();
   open("/subscription");
   const heading = await screen.findByRole("heading", { name: "专属订阅链接" });
-  await screen.findByText("服务端尚未接入节点统计。");
   const account = screen.getByRole("button", { name: "管理员账号菜单" });
 
   fireEvent.click(account);
@@ -159,20 +257,74 @@ test("signs out from the Markdown page's navigation", async () => {
   );
 });
 
-test("shows account usage and distinguishes offline from unreadable metrics", async () => {
+test("updates usage and the open device table from WebSocket snapshots", async () => {
   const usage = {
     sources: [
       { protocol: "hysteria2", onlineCount: 0, uploadBytes: 1024, downloadBytes: 3072 },
       { protocol: "xray", onlineCount: null, uploadBytes: null, downloadBytes: null },
     ],
+    devices: [],
     observedAt: 1700000000,
   };
-  mockDashboard(usage);
+  mockDashboard();
   open("/subscription");
 
   const panel = await screen.findByRole("region", { name: "连接与流量" });
-  expect(await within(panel).findByText("0 台客户端")).toBeInTheDocument();
+  const socket = sockets[0];
+  expect(socket.url.href).toBe("ws://localhost/api/usage/ws");
+  pushSnapshot(socket, usage);
+  expect(within(panel).getByText("0 台客户端")).toBeInTheDocument();
   expect(within(panel).getByText("暂不可用")).toBeInTheDocument();
   expect(within(panel).getByText("4 KiB")).toBeInTheDocument();
   expect(within(panel).getByText(/部分节点暂无数据/)).toBeInTheDocument();
+  expect(global.fetch).not.toHaveBeenCalledWith("/api/usage", expect.anything());
+
+  const dialog = panel.querySelector("dialog");
+  dialog.showModal = () => { dialog.open = true; };
+  fireEvent.click(within(panel).getByRole("button", { name: "查看详情" }));
+  expect(screen.getByRole("dialog", { name: "设备流量详情" })).toBeVisible();
+  expect(within(dialog).getByText("当前没有在线设备。")).toBeInTheDocument();
+
+  const laptop = { deviceId: "laptop", protocol: "xray", name: "笔记本", ips: ["192.0.2.1"],
+    online: true, uploadBytes: 2048, downloadBytes: 4096 };
+  const phone = { deviceId: "phone", protocol: "hysteria2", name: "手机", ips: [],
+    online: false, uploadBytes: 0, downloadBytes: null };
+  const liveUsage = {
+    ...usage,
+    sources: [{ protocol: "xray", onlineCount: 1, uploadBytes: 2048, downloadBytes: 4096 }],
+    devices: [laptop, phone],
+  };
+  pushSnapshot(socket, liveUsage);
+  expect(within(panel).getByText("1 个来源 IP")).toBeInTheDocument();
+  const table = within(dialog).getByRole("table");
+  const laptopRow = within(table).getByRole("row", { name: /笔记本/ });
+  expect(within(laptopRow).getByText("192.0.2.1")).toBeInTheDocument();
+  expect(within(laptopRow).getByText("6 KiB")).toBeInTheDocument();
+  const phoneRow = within(table).getByRole("row", { name: /手机/ });
+  expect(within(phoneRow).getByText("离线")).toBeInTheDocument();
+  expect(within(phoneRow).getByText("0 B")).toBeInTheDocument();
+  expect(within(phoneRow).getAllByText("未知")).toHaveLength(3);
+
+  pushSnapshot(socket, {
+    ...liveUsage,
+    devices: [phone, { ...laptop, ips: ["192.0.2.2"], downloadBytes: 8192 }],
+  });
+  expect(within(table).getByRole("row", { name: /笔记本/ })).toBe(laptopRow);
+  expect(within(laptopRow).getByText("192.0.2.2")).toBeInTheDocument();
+  expect(within(laptopRow).getByText("8 KiB")).toBeInTheDocument();
+  expect(within(laptopRow).getByText("10 KiB")).toBeInTheDocument();
+
+  jest.useFakeTimers();
+  try {
+    await act(() => socket.onclose({ code: 1006 }));
+    expect(within(dialog).getByText("实时连接已断开，正在重连。")).toBeInTheDocument();
+    expect(within(table).getByText("笔记本")).toBeInTheDocument();
+    act(() => jest.advanceTimersByTime(1000));
+    expect(sockets).toHaveLength(2);
+    pushSnapshot(sockets[1], usage);
+    expect(within(dialog).queryByRole("table")).not.toBeInTheDocument();
+    expect(within(panel).getByText(/实时更新/)).toBeInTheDocument();
+  } finally {
+    jest.useRealTimers();
+  }
 });

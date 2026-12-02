@@ -23,6 +23,7 @@ export const routes = [
   { path: "/login", element: <Console /> },
   { path: "/subscription", element: <Console /> },
   { path: "/markdown", element: <Console /> },
+  { path: "/chat", element: <Console /> },
   {
     path: "/imageList",
     element: <Navigate to="/examples/imageList" replace />,

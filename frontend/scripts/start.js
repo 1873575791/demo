@@ -107,6 +107,14 @@ checkBrowsers(paths.appPath, isInteractive)
       target: target.origin,
       changeOrigin: true,
       secure: true,
+      ws: true,
+      onProxyReqWs(proxyReq, req) {
+        if (req.headers.origin === frontendOrigin) {
+          proxyReq.setHeader('origin', apiOrigin);
+        } else {
+          proxyReq.removeHeader('origin');
+        }
+      },
       onProxyReq(proxyReq, req) {
         // Only translate requests from this development server's browser origin.
         if (req.headers.origin === frontendOrigin) {

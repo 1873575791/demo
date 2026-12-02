@@ -3,6 +3,7 @@ import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import Brand from "../Brand";
 import { request } from "./api";
 import { avatarTypes, prepareAvatar, uploadAvatarToOss } from "./avatar";
+import AdminChat from "./AdminChat";
 import SubscriptionUsage from "./SubscriptionUsage";
 
 const MarkdownViewer = lazy(() => import("./MarkdownViewer"));
@@ -15,6 +16,11 @@ const formatDate = (seconds) =>
   seconds ? date.format(new Date(seconds * 1000)) : "尚无记录";
 const primary = "ui-button ui-button-primary";
 const secondary = "ui-button ui-button-secondary";
+const consoleTabs = [
+  { to: "/subscription", label: "订阅管理" },
+  { to: "/markdown", label: "Markdown 预览" },
+  { to: "/chat", label: "聊天室" },
+];
 
 export function Login({ onLogin, notify }) {
   const [pending, setPending] = useState(false);
@@ -509,10 +515,8 @@ export default function Console() {
       profile &&
       (location.pathname === "/" || location.pathname === "/login")
     ) {
-      navigate(
-        location.state?.from === "/markdown" ? "/markdown" : "/subscription",
-        { replace: true },
-      );
+      const destination = consoleTabs.find(({ to }) => to === location.state?.from);
+      navigate(destination?.to ?? "/subscription", { replace: true });
     }
   }, [profile, location.pathname, location.state, navigate]);
 
@@ -559,10 +563,7 @@ export default function Console() {
           {profile ? (
             <nav aria-label="平台导航" className="site-navigation">
               <div className="site-tabs">
-                {[
-                  { to: "/subscription", label: "订阅管理" },
-                  { to: "/markdown", label: "Markdown 预览" },
-                ].map((item) => (
+                {consoleTabs.map((item) => (
                   <NavLink
                     key={item.to}
                     to={item.to}
@@ -609,6 +610,8 @@ export default function Console() {
           <p role="status" className="ui-panel ui-state">
             正在连接管理台…
           </p>
+        ) : profile && location.pathname === "/chat" ? (
+          <AdminChat csrf={profile.csrf} onSessionExpired={onSessionExpired} />
         ) : profile && isMarkdown ? (
           <Suspense
             fallback={

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import importlib.util
 import io
@@ -10,7 +11,8 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 spec = importlib.util.spec_from_file_location("console_server", Path(__file__).parents[1] / "server.py")
 server = importlib.util.module_from_spec(spec)
@@ -56,9 +58,9 @@ class ConsoleTests(unittest.TestCase):
         self.temp.cleanup()
 
     def call(self, path, method="GET", data=None, origin="https://console.example", csrf=None, cookie=None,
-             raw=None, content_type="application/json"):
+             raw=None, content_type="application/json", query=""):
         body = raw if raw is not None else json.dumps(data or {}).encode()
-        env = {"PATH_INFO": path, "REQUEST_METHOD": method, "CONTENT_LENGTH": str(len(body)),
+        env = {"PATH_INFO": path, "QUERY_STRING": query, "REQUEST_METHOD": method, "CONTENT_LENGTH": str(len(body)),
                "CONTENT_TYPE": content_type, "wsgi.input": io.BytesIO(body),
                "HTTP_ORIGIN": origin, "REMOTE_ADDR": "127.0.0.1", "HTTP_COOKIE": self.cookie if cookie is None else cookie}
         if csrf:
@@ -114,6 +116,109 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call("/api/state", cookie=primary_cookie)["status"], 200)
         accounts.unlink()
         self.assertEqual(self.call("/api/session", "POST", {"username": name, "password": password})["status"], 401)
+
+    def test_admin_chat_is_shared_private_and_persistent(self):
+        path = "/api/chat/messages"
+        client_id = "a" * 32
+        self.assertEqual(self.call(path)["status"], 401)
+        self.assertEqual(self.call(path, "POST", {"text": "你好", "clientId": client_id})["status"], 401)
+
+        primary = self.login()
+        username = "18000000001"
+        (self.root / "runtime" / "admin-accounts.json").write_text(json.dumps({username: self.encoded}))
+        login = self.call("/api/session", "POST", {"username": username, "password": self.password})
+        self.assertEqual(login["status"], 200)
+        other_cookie = login["headers"]["Set-Cookie"].split(";")[0]
+        other_csrf = json.loads(login["body"])["csrf"]
+
+        payload = {"text": "  你好\n<em>保留原文</em>  ", "clientId": client_id, "username": username}
+        self.assertEqual(self.call(path, "POST", payload)["status"], 403)
+        self.assertEqual(self.call(path, "POST", payload, csrf=primary["csrf"], origin="https://other.example")["status"], 403)
+        for invalid in ("   ", "中" * 501):
+            self.assertEqual(self.call(path, "POST", {**payload, "text": invalid}, csrf=primary["csrf"])["status"], 400)
+        sent = self.call(path, "POST", payload, csrf=primary["csrf"])
+        self.assertEqual(sent["status"], 200)
+        first = json.loads(sent["body"])
+        self.assertTrue(first["own"])
+        self.assertNotEqual(first["sender"], "180****0001")
+        self.assertEqual(first["text"], "你好\n<em>保留原文</em>")
+        retry = self.call(path, "POST", payload, csrf=primary["csrf"])
+        self.assertEqual(json.loads(retry["body"]), first)
+        reply = self.call(path, "POST", {"text": "收到", "clientId": client_id}, csrf=other_csrf, cookie=other_cookie)
+        self.assertEqual(reply["status"], 200)
+        second = json.loads(reply["body"])
+
+        server.initialize()
+        with patch.object(server, "CHAT_PAGE_SIZE", 1):
+            recent = json.loads(self.call(path, cookie=other_cookie)["body"])
+            self.assertEqual(recent, {"messages": [second], "hasMore": True})
+            earlier = self.call(path, cookie=other_cookie, query=f"before={second['id']}")
+            self.assertEqual(json.loads(earlier["body"]), {"messages": [{**first, "own": False}], "hasMore": False})
+            self.assertNotIn(server.ADMIN_USERNAME.encode(), earlier["body"])
+            newer = json.loads(self.call(path, query=f"after={first['id']}")["body"])
+            self.assertEqual(newer, {"messages": [{**second, "own": False}], "hasMore": False})
+            self.assertEqual(self.call(path, query="after=1&before=2")["status"], 400)
+
+    def test_chat_websocket_pushes_saved_messages_and_resumes_from_cursor(self):
+        profile = self.login()
+        origin = "https://console.example"
+        http_path = "/api/chat/messages"
+        socket_path = "/api/chat/ws"
+
+        async def http_adapter(scope, receive, send):
+            event = await receive()
+            reply = self.call(scope["path"], "POST", raw=event["body"], csrf=profile["csrf"])
+            await send({"type": "http.response.start", "status": reply["status"]})
+
+        async def exercise(app):
+            valid_headers = [(b"origin", origin.encode()), (b"cookie", self.cookie.encode())]
+            for headers, query in ((valid_headers[:1], b""), (valid_headers[1:], b""),
+                                   (valid_headers, b"before=1")):
+                rejected = AsyncMock()
+                await app({"type": "websocket", "path": socket_path, "headers": headers, "query_string": query},
+                          AsyncMock(return_value={"type": "websocket.connect"}), rejected)
+                rejected.assert_awaited_once_with({"type": "websocket.close", "code": 1008})
+
+            async def socket(query=b""):
+                incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+                await incoming.put({"type": "websocket.connect"})
+                scope = {"type": "websocket", "path": socket_path, "headers": valid_headers, "query_string": query}
+                connection = asyncio.create_task(app(scope, incoming.get, outgoing.put))
+                self.assertEqual(await asyncio.wait_for(outgoing.get(), timeout=1), {"type": "websocket.accept"})
+                return incoming, outgoing, connection
+
+            async def read_page(outgoing):
+                event = await asyncio.wait_for(outgoing.get(), timeout=1)
+                self.assertEqual(event["type"], "websocket.send")
+                return json.loads(event["text"])["messages"]
+
+            async def post(text, client_id):
+                body = json.dumps({"text": text, "clientId": client_id}).encode()
+                send = AsyncMock()
+                await app({"type": "http", "path": http_path, "method": "POST"},
+                          AsyncMock(return_value={"type": "http.request", "body": body}), send)
+                send.assert_awaited_once_with({"type": "http.response.start", "status": 200})
+
+            incoming, outgoing, connection = await socket()
+            self.assertEqual(await read_page(outgoing), [])
+            await post("第一条", "a" * 32)
+            first = (await read_page(outgoing))[0]
+            self.assertEqual(first["text"], "第一条")
+            await incoming.put({"type": "websocket.disconnect"})
+            await asyncio.wait_for(connection, timeout=1)
+
+            await post("第二条", "b" * 32)
+            await post("第三条", "c" * 32)
+            with patch.object(server, "CHAT_PAGE_SIZE", 1):
+                incoming, outgoing, connection = await socket(f"after={first['id']}".encode())
+                self.assertEqual((await read_page(outgoing))[0]["text"], "第二条")
+                self.assertEqual((await read_page(outgoing))[0]["text"], "第三条")
+                await incoming.put({"type": "websocket.disconnect"})
+                await asyncio.wait_for(connection, timeout=1)
+
+        adapter = SimpleNamespace(WSGIMiddleware=lambda application: http_adapter)
+        with patch.dict("sys.modules", {"a2wsgi": adapter}):
+            asyncio.run(exercise(server.create_asgi_app()))
 
     def test_avatar_replacement_is_persistent_and_scoped_to_the_signed_in_admin(self):
         path = "/api/user/avatar"
@@ -292,6 +397,97 @@ class ConsoleTests(unittest.TestCase):
             {"protocol": "hysteria2", "onlineCount": 0, "uploadBytes": None, "downloadBytes": None},
         ])
 
+    def test_usage_device_traffic_is_attributed_only_to_mapped_identities(self):
+        self.login()
+        mapping = self.root / "runtime" / "usage-devices.json"
+        mapping.write_text(json.dumps({"xray": {"laptop-id": "笔记本", "phone-id": "手机"}}))
+        laptop_ip = "2001:db8::1"
+
+        def xray_stats(address, command, argument):
+            email = next(email for email in ("laptop-id", "phone-id", "shared-id") if email in argument)
+            prefix = f"user>>>{email}>>>"
+            if command == "statsonline":
+                return {"stat": {"name": prefix + "online", "value": "0" if email == "phone-id" else "1"}}
+            if command == "statsonlineiplist":
+                self.assertNotEqual(email, "phone-id")
+                ip = laptop_ip if email == "laptop-id" else "192.0.2.1"
+                return {"name": prefix + "online", "ips": {ip: "1700000000"}}
+            return {"stat": [{"name": prefix + "traffic>>>" + direction,
+                              "value": "256" if email == "phone-id" else "1024"}
+                             for direction in ("uplink", "downlink")]}
+
+        with patch.dict(os.environ, {"VPN_XRAY_STATS_SERVER": "127.0.0.1:10085", "VPN_XRAY_STATS_EMAIL": "shared-id"}), \
+             patch.object(server, "xray_stats", side_effect=xray_stats):
+            body = json.loads(self.call("/api/usage")["body"])
+            laptop_ip = "2001:db8::2"
+            mapping.write_text(json.dumps({"xray": {"laptop-id": "工作笔记本", "phone-id": "手机"}}))
+            updated_laptop = server.subscription_usage()["devices"][1]
+        self.assertEqual(body["sources"], [
+            {"protocol": "xray", "onlineCount": 2, "uploadBytes": 2304, "downloadBytes": 2304},
+        ])
+        device_ids = [device.pop("deviceId") for device in body["devices"]]
+        self.assertEqual(len(set(device_ids)), 3)
+        self.assertEqual(updated_laptop["deviceId"], device_ids[1])
+        self.assertEqual(updated_laptop["ips"], ["2001:db8::2"])
+        self.assertEqual(updated_laptop["name"], "工作笔记本")
+        self.assertEqual(body["devices"], [
+            {"protocol": "xray", "name": None, "ips": ["192.0.2.1"], "online": True,
+             "uploadBytes": None, "downloadBytes": None},
+            {"protocol": "xray", "name": "笔记本", "ips": ["2001:db8::1"], "online": True,
+             "uploadBytes": 1024, "downloadBytes": 1024},
+            {"protocol": "xray", "name": "手机", "ips": [], "online": False,
+             "uploadBytes": 256, "downloadBytes": 256},
+        ])
+        self.assertTrue(body["detailsIncomplete"])
+        self.assertNotIn("laptop-id", json.dumps(body))
+
+    def test_hysteria_device_traffic_keeps_offline_totals_and_handles_shared_identity(self):
+        (self.root / "runtime" / "usage-devices.json").write_text(json.dumps({"hysteria2": {"phone-id": "手机"}}))
+        traffic = {"phone-id": {"tx": 0, "rx": 2048}}
+        with patch.dict(os.environ, {"VPN_HY2_STATS_URL": "http://127.0.0.1:9999", "VPN_HY2_STATS_SECRET": "fixture",
+                                     "VPN_HY2_STATS_ID": ""}), patch.object(server, "hysteria_stats", side_effect=[
+            {}, traffic, {"phone-id": 2}, traffic, None, traffic,
+        ]):
+            offline, shared, unavailable = [server.subscription_usage()["devices"][0] for _ in range(3)]
+
+        self.assertEqual(offline["deviceId"], shared["deviceId"])
+        self.assertEqual((offline["online"], offline["uploadBytes"], offline["downloadBytes"]), (False, 0, 2048))
+        self.assertEqual((shared["online"], shared["uploadBytes"], shared["downloadBytes"]), (True, None, None))
+        self.assertEqual((unavailable["online"], unavailable["uploadBytes"], unavailable["downloadBytes"]),
+                         (None, 0, 2048))
+
+    def test_usage_socket_checks_origin_and_stops_pushing_after_logout(self):
+        profile = self.login()
+        snapshots = [json.dumps({"sources": [], "devices": [{"deviceId": "phone", "uploadBytes": value}]})
+                     for value in (1024, 2048)]
+
+        async def exercise(origin, cookie, logout=False):
+            scope = {"path": "/api/usage/ws", "headers": [(b"origin", origin.encode()), (b"cookie", cookie.encode())]}
+            receive = AsyncMock(side_effect=[{"type": "websocket.connect"}, asyncio.TimeoutError(),
+                                             {"type": "websocket.disconnect"}])
+            snapshot = AsyncMock(side_effect=snapshots)
+            events = []
+
+            async def send(event):
+                events.append(event)
+                if logout and event["type"] == "websocket.send":
+                    self.assertEqual(self.call("/api/logout", "POST", csrf=profile["csrf"])["status"], 200)
+
+            await server.usage_socket(scope, receive, send, snapshot)
+            return events
+
+        for origin, cookie in [("https://other.example", self.cookie), ("https://console.example", "")]:
+            self.assertEqual(asyncio.run(exercise(origin, cookie)), [{"type": "websocket.close", "code": 1008}])
+        self.assertEqual(asyncio.run(exercise("https://console.example", self.cookie)), [
+            {"type": "websocket.accept"},
+            {"type": "websocket.send", "text": snapshots[0]},
+            {"type": "websocket.send", "text": snapshots[1]},
+        ])
+        self.assertEqual(asyncio.run(exercise("https://console.example", self.cookie, logout=True)), [
+            {"type": "websocket.accept"}, {"type": "websocket.send", "text": snapshots[0]},
+            {"type": "websocket.close", "code": 1008},
+        ])
+
     def test_wrong_username_or_password_and_old_key_rejected(self):
         for data in [{"username": "other", "password": self.password}, {"username": server.ADMIN_USERNAME, "password": "incorrect"}, {"key": "old-admin-key"}, {"username": "管理员", "password": self.password}]:
             self.assertEqual(self.call("/api/session", "POST", data)["status"], 401)
@@ -350,7 +546,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call("/api/state", cookie="vpn_session=legacy-session")["status"], 401)
 
     def test_static_routes_and_private_files(self):
-        for path in ["/", "/login", "/subscription", "/markdown", "/examples/regular"]:
+        for path in ["/", "/login", "/subscription", "/markdown", "/chat", "/examples/regular"]:
             self.assertEqual(self.call(path)["status"], 200)
         self.assertEqual(self.call("/static/../../server.py")["status"], 404)
         self.assertEqual(self.call("/api/state")["status"], 401)

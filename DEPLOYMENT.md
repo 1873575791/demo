@@ -14,6 +14,35 @@ npm run start
 
 The existing production release packages `frontend/build` as `web/` and configures the Python service to serve it with `VPN_WEB_ROOT`. To host the frontend separately, serve `frontend/build` with HTML history fallback and forward `/api/`, `/sub/`, and `/healthz` to the Python service on the same public origin. Set `VPN_BASE_URL` on the backend to that origin and forward the browser's `Origin` header.
 
+### Enable WebSocket updates
+
+On an existing deployment, install the backend requirements from the reviewed checkout into the service virtualenv. Use `sudo systemctl edit vpn-console` to set the HTTP and WebSocket entry point.
+
+```sh
+sudo /opt/vpn-console/.venv/bin/python -m pip install -r backend/requirements.txt
+```
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/opt/vpn-console/.venv/bin/python /opt/vpn-console/current/backend/server.py
+```
+
+Add the following location to the existing HTTPS Nginx server block. Add the same block for `/api/chat/ws`, keeping the exact-match `location =` directive. Adjust the loopback port if the service runs on a different port.
+
+```nginx
+location = /api/usage/ws {
+    proxy_pass http://127.0.0.1:8765;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 90s;
+}
+```
+
+Run `sudo nginx -t`, then `sudo systemctl reload nginx` and `sudo systemctl restart vpn-console`. After signing in, check that the usage panel displays `实时更新` and the administrator chat displays `实时连接`. When its WebSocket is unavailable, chat temporarily synchronizes through the existing HTTP proxy and retries the socket.
+
 ## Tests and build
 
 ```sh
@@ -52,7 +81,7 @@ Administrators use the same login page and manage the same subscription. Run the
 
 ## Subscription usage metrics
 
-Connect each node that appears in this subscription to the console. The backend reads the nodes on loopback and returns only aggregate counts and byte totals to the signed-in administrator. The client counts from Hysteria 2 and the source IP counts from Xray are shown separately. The same device can appear on both nodes, and multiple devices can share an IP address.
+Connect each node that appears in this subscription to the console. The backend reads the nodes on loopback and sends usage data to signed-in administrators. The client counts from Hysteria 2 and the source IP counts from Xray are shown separately. The same device can appear on both nodes, and multiple devices can share an IP address.
 
 - **Hysteria 2**. Set `trafficStats.listen` to `127.0.0.1:9999` and set `trafficStats.secret` in the node's existing server configuration. Set `VPN_HY2_STATS_ID` to the statistics ID for the authentication identity in this subscription. See the [Hysteria 2 Traffic Stats API](https://hysteria.network/docs/advanced/Traffic-Stats-API/).
 - **Xray**. Enable `StatsService` on a loopback API listener such as `127.0.0.1:10085`, set `stats` to `{}`, and enable `statsUserUplink`, `statsUserDownlink`, and `statsUserOnline` for the subscriber's policy level. Set `VPN_XRAY_STATS_EMAIL` to the matching subscriber's `email` in the Xray inbound. The console invokes the installed `xray api statsonline` and `statsquery` commands. If the console service cannot find `xray` on its `PATH`, set `VPN_XRAY_BINARY` to the executable's absolute path. See the [Xray API](https://xtls.github.io/en/config/api.html) and [Xray policy](https://xtls.github.io/en/config/policy.html).
@@ -74,7 +103,18 @@ Add the following drop-in with `sudo systemctl edit vpn-console`, then run `sudo
 EnvironmentFile=-/etc/vpn-console-usage.env
 ```
 
-The dashboard refreshes every 15 seconds while it is open. Traffic is upload plus download from the node counters for the configured subscription identities. It starts when node counting is enabled and resets when the node counters reset. Rotating the Clash download link leaves the existing node identities and their counters in place.
+The backend sends a WebSocket snapshot when the dashboard connects and samples the nodes every 15 seconds while it is open. Traffic is upload plus download from the node counters for the configured identities. It starts when node counting is enabled and resets when the node counters reset. Rotating the Clash download link leaves the existing node identities and their counters in place.
+
+For device names and per-device traffic, give each device its own node credential and map its statistics identity to a display name in `usage-devices.json` under `VPN_DATA_DIR` (`/var/lib/vpn-console` in production). Keep the file readable by the console service. For Xray, create a client entry with its own UUID and distinct `email`, then use the `email` as the key. For Hysteria 2, use the individual client's authentication ID, such as the username with `userpass` authentication. Each device must connect with its assigned credentials.
+
+```json
+{
+  "xray": { "laptop@example.test": "笔记本" },
+  "hysteria2": { "phone-id": "手机" }
+}
+```
+
+The configured identities are included in the totals alongside any existing shared subscription identity. The device table updates with each WebSocket snapshot and shows connection status, cumulative upload, cumulative download, and their sum. Mapped devices stay in the table when offline. A node counter may reset when the node restarts or clears its statistics. Xray needs an installed version that supports `xray api statsonlineiplist` to show current source IPs. Shared Xray credentials can show source IPs, with unknown device names and per-device traffic. Hysteria 2 reports online counts and traffic by identity. Its source IPs appear as unknown.
 
 ## Avatar storage on Alibaba Cloud OSS
 
