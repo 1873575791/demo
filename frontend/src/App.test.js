@@ -12,6 +12,9 @@ test("submits the administrator login without placing credentials in a URL", asy
     });
   render(<Login onLogin={onLogin} notify={notify} />);
   expect(screen.getByLabelText("管理员账号")).toHaveValue("18735755791");
+  fireEvent.change(screen.getByLabelText("管理员账号"), {
+    target: { value: "18000000001" },
+  });
   fireEvent.change(screen.getByLabelText("登录密码"), {
     target: { value: "fixture-password" },
   });
@@ -25,7 +28,7 @@ test("submits the administrator login without placing credentials in a URL", asy
       method: "POST",
       credentials: "same-origin",
       body: JSON.stringify({
-        username: "18735755791",
+        username: "18000000001",
         password: "fixture-password",
       }),
     }),

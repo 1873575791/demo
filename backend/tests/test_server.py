@@ -73,6 +73,37 @@ class ConsoleTests(unittest.TestCase):
         for flag in ["HttpOnly", "SameSite=Strict", "Secure", "Max-Age=14400"]:
             self.assertIn(flag, r["headers"]["Set-Cookie"])
 
+    def test_additional_admin_preserves_primary_session_and_subscription(self):
+        primary = self.login()
+        primary_cookie = self.cookie
+        name, password = "18000000001", "secondary-fixture-password"
+        accounts = self.root / "runtime" / "admin-accounts.json"
+        accounts.write_text(json.dumps({name: server.hash_password(password)}))
+        bad = self.call("/api/session", "POST", {"username": name, "password": self.password})
+        self.assertEqual(bad["status"], 401)
+        result = self.call("/api/session", "POST", {"username": name, "password": password})
+        self.assertEqual(result["status"], 200)
+        second = json.loads(result["body"])
+        second_cookie = result["headers"]["Set-Cookie"].split(";")[0]
+        self.assertEqual(second["username"], name)
+        self.assertEqual(second["subscriptionUrl"], primary["subscriptionUrl"])
+        self.assertEqual(self.call("/api/state", cookie=primary_cookie)["status"], 200)
+        state = self.call("/api/state", cookie=second_cookie)
+        self.assertEqual(json.loads(state["body"])["username"], name)
+        self.assertEqual(self.call("/api/logout", "POST", {}, csrf=primary["csrf"], cookie=second_cookie)["status"], 403)
+        accounts.write_text(json.dumps({name: server.hash_password("rotated-fixture-password")}))
+        self.assertEqual(self.call("/api/state", cookie=second_cookie)["status"], 401)
+        self.assertEqual(self.call("/api/state", cookie=primary_cookie)["status"], 200)
+        accounts.unlink()
+        self.assertEqual(self.call("/api/session", "POST", {"username": name, "password": password})["status"], 401)
+
+    def test_additional_accounts_cannot_override_primary(self):
+        accounts = self.root / "runtime" / "admin-accounts.json"
+        accounts.write_text(json.dumps({server.ADMIN_USERNAME: server.hash_password("override-fixture-password")}))
+        self.login()
+        accounts.write_text("malformed")
+        self.assertEqual(self.call("/api/state")["status"], 200)
+
     def test_usage_requires_admin_and_supports_unconfigured_nodes(self):
         with patch.object(server, "subscription_usage", wraps=server.subscription_usage) as usage:
             self.assertEqual(self.call("/api/usage")["status"], 401)

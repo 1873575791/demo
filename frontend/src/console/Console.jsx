@@ -65,7 +65,10 @@ export function Login({ onLogin, notify }) {
               name="username"
               autoComplete="username"
               defaultValue="18735755791"
-              readOnly
+              required
+              inputMode="numeric"
+              pattern="[0-9]{11}"
+              maxLength={11}
               className="ui-input ui-input-muted"
             />
           </div>

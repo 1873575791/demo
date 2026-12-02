@@ -1,4 +1,4 @@
-"""Single-admin subscription console. Runtime credentials and VPN data stay off Git."""
+"""Administrator subscription console. Runtime credentials and VPN data stay off Git."""
 
 import hashlib
 import hmac
@@ -33,6 +33,24 @@ def hash_password(password):
 
 def password_hash():
     return os.environ.get("VPN_ADMIN_PASSWORD_HASH", "")
+
+
+def admin_accounts():
+    accounts = {ADMIN_USERNAME: password_hash()} if password_hash() else {}
+    try:
+        extra = json.loads((settings()[0] / "admin-accounts.json").read_text())
+        if isinstance(extra, dict):
+            accounts.update({name: value for name, value in extra.items()
+                             if isinstance(name, str) and name.isascii() and name.isdecimal()
+                             and len(name) == 11 and name != ADMIN_USERNAME and isinstance(value, str) and value})
+    except (OSError, ValueError):
+        pass
+    return accounts
+
+
+def credential_fingerprint(username, encoded):
+    # Keep existing primary-administrator sessions valid during migration.
+    return digest(encoded if username == ADMIN_USERNAME else username + "\0" + encoded)
 
 
 def verify_password(password, encoded):
@@ -111,7 +129,8 @@ def body_json(environ):
 
 
 def session(environ, db):
-    if not password_hash():
+    accounts = admin_accounts()
+    if not accounts:
         return None
     try:
         cookies = SimpleCookie()
@@ -119,18 +138,23 @@ def session(environ, db):
         token = cookies[COOKIE].value
     except (KeyError, ValueError, CookieError):
         return None
-    return db.execute("SELECT * FROM sessions WHERE hash=? AND expires>? AND auth_hash=?",
-                      (digest(token), int(time.time()), digest(password_hash()))).fetchone()
+    row = db.execute("SELECT * FROM sessions WHERE hash=? AND expires>?",
+                     (digest(token), int(time.time()))).fetchone()
+    if row:
+        for username, encoded in accounts.items():
+            if hmac.compare_digest(row["auth_hash"] or "", credential_fingerprint(username, encoded)):
+                return {**dict(row), "username": username}
+    return None
 
 
-def public_state(db, csrf):
+def public_state(db, csrf, username=ADMIN_USERNAME):
     _, base = settings()
     row = db.execute("SELECT * FROM state WHERE id=1").fetchone()
     return {
         "subscriptionUrl": base + "/sub/" + row["token"] + "/clash.yaml",
         "version": row["version"], "updatedAt": row["updated"],
         "downloads": row["downloads"], "lastDownload": row["last_download"],
-        "server": urlsplit(base).hostname, "csrf": csrf, "username": ADMIN_USERNAME,
+        "server": urlsplit(base).hostname, "csrf": csrf, "username": username,
     }
 
 
@@ -224,8 +248,8 @@ def subscription_usage():
 
 
 def login(environ, start, payload):
-    encoded = password_hash()
-    if not encoded:
+    accounts = admin_accounts()
+    if not accounts:
         return response(start, "503 Service Unavailable", {"error": "管理员登录尚未配置"})
     now = int(time.time())
     ip = digest(environ.get("HTTP_X_REAL_IP", environ.get("REMOTE_ADDR", "unknown")))
@@ -240,16 +264,17 @@ def login(environ, start, payload):
     username, password = payload.get("username", ""), payload.get("password", "")
     if not isinstance(username, str) or not isinstance(password, str) or len(password) > 256:
         return response(start, "401 Unauthorized", {"error": "账号或密码不正确"})
-    valid_password = verify_password(password, encoded)
-    if not hmac.compare_digest(username.encode(), ADMIN_USERNAME.encode()) or not valid_password:
+    encoded = accounts.get(username, "")
+    valid_password = verify_password(password, encoded or password_hash() or next(iter(accounts.values())))
+    if not encoded or not valid_password:
         return response(start, "401 Unauthorized", {"error": "账号或密码不正确"})
     key, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
     with connect() as db:
-        db.execute("DELETE FROM sessions WHERE expires<=? OR auth_hash IS NULL OR auth_hash<>?", (now, digest(encoded)))
-        db.execute("INSERT INTO sessions(hash,csrf,expires,auth_hash) VALUES(?,?,?,?)", (digest(key), csrf, now + 14400, digest(encoded)))
+        db.execute("DELETE FROM sessions WHERE expires<=? OR auth_hash IS NULL", (now,))
+        db.execute("INSERT INTO sessions(hash,csrf,expires,auth_hash) VALUES(?,?,?,?)", (digest(key), csrf, now + 14400, credential_fingerprint(username, encoded)))
         _, base = settings()
         secure = "; Secure" if base.startswith("https://") else ""
-        return response(start, "200 OK", public_state(db, csrf), headers=[
+        return response(start, "200 OK", public_state(db, csrf, username), headers=[
             ("Set-Cookie", f"{COOKIE}={key}; Path=/; HttpOnly; SameSite=Strict; Max-Age=14400{secure}")])
 
 
@@ -312,14 +337,14 @@ def dispatch(environ, start):
         if method == "POST" and not hmac.compare_digest(environ.get("HTTP_X_CSRF_TOKEN", ""), auth["csrf"]):
             return response(start, "403 Forbidden", {"error": "请求校验失败，请重新登录"})
         if path == "/api/state" and method == "GET":
-            return response(start, "200 OK", public_state(db, auth["csrf"]))
+            return response(start, "200 OK", public_state(db, auth["csrf"], auth["username"]))
         if path == "/api/usage" and method == "GET":
             return response(start, "200 OK", subscription_usage())
         if path == "/api/reset" and method == "POST":
             if payload.get("confirm") is not True:
                 return response(start, "400 Bad Request", {"error": "请确认重置订阅链接"})
             db.execute("UPDATE state SET token=?,version=version+1,updated=? WHERE id=1", (secrets.token_urlsafe(32), int(time.time())))
-            return response(start, "200 OK", public_state(db, auth["csrf"]))
+            return response(start, "200 OK", public_state(db, auth["csrf"], auth["username"]))
         if path == "/api/logout" and method == "POST":
             db.execute("DELETE FROM sessions WHERE hash=?", (auth["hash"],))
             return response(start, "200 OK", {"ok": True}, headers=[("Set-Cookie", COOKIE + "=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0")])
