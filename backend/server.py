@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parent
 ADMIN_USERNAME = "18735755791"
 COOKIE = "vpn_session"
 ITERATIONS = 600_000
+MAX_AVATAR_BYTES = 512 * 1024
+MAX_AVATAR_SIZE = 256
 
 
 def digest(value):
@@ -100,6 +102,8 @@ def initialize():
             db.execute("ALTER TABLE sessions ADD COLUMN auth_hash TEXT")
         db.execute("CREATE TABLE IF NOT EXISTS login_attempts (ip_hash TEXT NOT NULL, requested INTEGER NOT NULL)")
         db.execute("CREATE INDEX IF NOT EXISTS login_attempts_time ON login_attempts(requested)")
+        db.execute("""CREATE TABLE IF NOT EXISTS admin_avatars (
+            username TEXT PRIMARY KEY, image BLOB NOT NULL, version TEXT NOT NULL)""")
         db.execute("INSERT OR IGNORE INTO state(id,admin_hash,token,version,updated) VALUES(1,?,?,1,?)",
                    (digest(secrets.token_urlsafe(32)), secrets.token_urlsafe(32), int(time.time())))
     (directory / "state.sqlite").chmod(0o600)
@@ -147,15 +151,48 @@ def session(environ, db):
     return None
 
 
-def public_state(db, csrf, username=ADMIN_USERNAME):
+def subscription_state(db):
     _, base = settings()
     row = db.execute("SELECT * FROM state WHERE id=1").fetchone()
     return {
         "subscriptionUrl": base + "/sub/" + row["token"] + "/clash.yaml",
         "version": row["version"], "updatedAt": row["updated"],
         "downloads": row["downloads"], "lastDownload": row["last_download"],
-        "server": urlsplit(base).hostname, "csrf": csrf, "username": username,
+        "server": urlsplit(base).hostname,
     }
+
+
+def user_profile(db, csrf, username):
+    avatar = db.execute("SELECT version FROM admin_avatars WHERE username=?", (username,)).fetchone()
+    return {
+        "username": username, "csrf": csrf,
+        "avatarUrl": f"/api/user/avatar?v={avatar['version']}" if avatar else None,
+    }
+
+
+def avatar_response(environ, start, db, auth):
+    username = auth["username"]
+    if environ["REQUEST_METHOD"] == "GET":
+        avatar = db.execute("SELECT image FROM admin_avatars WHERE username=?", (username,)).fetchone()
+        if avatar is None:
+            return response(start, "404 Not Found", {"error": "尚未设置头像"})
+        return response(start, "200 OK", avatar["image"], "image/png")
+
+    length = int(environ.get("CONTENT_LENGTH") or "0")
+    if length > MAX_AVATAR_BYTES:
+        return response(start, "413 Payload Too Large", {"error": "头像文件超过大小限制"})
+    if environ.get("CONTENT_TYPE") != "image/png" or length < 45:
+        return response(start, "400 Bad Request", {"error": "请选择有效的头像图片"})
+    image = environ["wsgi.input"].read(length)
+    if (len(image) != length or not image.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+            or not image.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")
+            or not all(0 < int.from_bytes(image[offset:offset + 4], "big") <= MAX_AVATAR_SIZE
+                       for offset in (16, 20))):
+        return response(start, "400 Bad Request", {"error": "请选择有效的头像图片"})
+    db.execute("""INSERT INTO admin_avatars(username, image, version) VALUES(?,?,?)
+        ON CONFLICT(username) DO UPDATE SET image=excluded.image, version=excluded.version""",
+               (username, image, secrets.token_urlsafe(12)))
+    return response(start, "200 OK", user_profile(db, auth["csrf"], username))
 
 
 def metric_count(value):
@@ -274,7 +311,7 @@ def login(environ, start, payload):
         db.execute("INSERT INTO sessions(hash,csrf,expires,auth_hash) VALUES(?,?,?,?)", (digest(key), csrf, now + 14400, credential_fingerprint(username, encoded)))
         _, base = settings()
         secure = "; Secure" if base.startswith("https://") else ""
-        return response(start, "200 OK", public_state(db, csrf, username), headers=[
+        return response(start, "200 OK", user_profile(db, csrf, username), headers=[
             ("Set-Cookie", f"{COOKIE}={key}; Path=/; HttpOnly; SameSite=Strict; Max-Age=14400{secure}")])
 
 
@@ -319,9 +356,8 @@ def dispatch(environ, start):
     if method == "POST":
         if environ.get("HTTP_ORIGIN") != base:
             return response(start, "403 Forbidden", {"error": "请求来源不匹配"})
-        payload = body_json(environ)
         if path == "/api/session":
-            return login(environ, start, payload)
+            return login(environ, start, body_json(environ))
     with connect() as db:
         if method == "GET" and path.startswith("/sub/"):
             expected = "/sub/" + db.execute("SELECT token FROM state WHERE id=1").fetchone()[0] + "/clash.yaml"
@@ -336,15 +372,21 @@ def dispatch(environ, start):
             return response(start, "401 Unauthorized", {"error": "请先登录管理台"})
         if method == "POST" and not hmac.compare_digest(environ.get("HTTP_X_CSRF_TOKEN", ""), auth["csrf"]):
             return response(start, "403 Forbidden", {"error": "请求校验失败，请重新登录"})
-        if path == "/api/state" and method == "GET":
-            return response(start, "200 OK", public_state(db, auth["csrf"], auth["username"]))
+        if path == "/api/user/avatar":
+            return avatar_response(environ, start, db, auth)
+        if method == "POST":
+            payload = body_json(environ)
+        if path == "/api/user" and method == "GET":
+            return response(start, "200 OK", user_profile(db, auth["csrf"], auth["username"]))
+        if path in ("/api/subscription", "/api/state") and method == "GET":
+            return response(start, "200 OK", subscription_state(db))
         if path == "/api/usage" and method == "GET":
             return response(start, "200 OK", subscription_usage())
         if path == "/api/reset" and method == "POST":
             if payload.get("confirm") is not True:
                 return response(start, "400 Bad Request", {"error": "请确认重置订阅链接"})
             db.execute("UPDATE state SET token=?,version=version+1,updated=? WHERE id=1", (secrets.token_urlsafe(32), int(time.time())))
-            return response(start, "200 OK", public_state(db, auth["csrf"], auth["username"]))
+            return response(start, "200 OK", subscription_state(db))
         if path == "/api/logout" and method == "POST":
             db.execute("DELETE FROM sessions WHERE hash=?", (auth["hash"],))
             return response(start, "200 OK", {"ok": True}, headers=[("Set-Cookie", COOKIE + "=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0")])
