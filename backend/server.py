@@ -1,6 +1,8 @@
 """Administrator subscription console. Runtime credentials and VPN data stay off Git."""
 
+import asyncio
 import base64
+import ipaddress
 import hashlib
 import hmac
 import http.client
@@ -13,11 +15,11 @@ import sqlite3
 import struct
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 ROOT = Path(__file__).resolve().parent
 ADMIN_USERNAME = "18735755791"
@@ -27,6 +29,10 @@ MAX_AVATAR_BYTES = 512 * 1024
 MAX_AVATAR_SIZE = 256
 OSS_UPLOAD_TTL = 300
 OSS_SIGNATURE_VERSION = "OSS4-HMAC-SHA256"
+USAGE_INTERVAL = 15
+CHAT_PAGE_SIZE = 50
+CHAT_MESSAGE_LIMIT = 500
+CHAT_SOCKET_RECHECK = 15
 _oss_role_credentials = None
 
 
@@ -250,6 +256,9 @@ def initialize():
         db.execute("""CREATE TABLE IF NOT EXISTS admin_avatar_uploads (
             username TEXT PRIMARY KEY, session_hash TEXT NOT NULL, bucket TEXT NOT NULL,
             upload_id TEXT NOT NULL, expires INTEGER NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS admin_chat_messages (
+            id INTEGER PRIMARY KEY, username TEXT NOT NULL, client_id TEXT NOT NULL,
+            text TEXT NOT NULL, sent_at INTEGER NOT NULL, UNIQUE(username, client_id))""")
         db.execute("INSERT OR IGNORE INTO state(id,admin_hash,token,version,updated) VALUES(1,?,?,1,?)",
                    (digest(secrets.token_urlsafe(32)), secrets.token_urlsafe(32), int(time.time())))
     (directory / "state.sqlite").chmod(0o600)
@@ -309,6 +318,55 @@ def subscription_state(db):
         "downloads": row["downloads"], "lastDownload": row["last_download"],
         "server": urlsplit(base).hostname,
     }
+
+
+def chat_message(row, username):
+    sender = row["username"]
+    return {"id": row["id"], "sender": f"{sender[:3]}****{sender[-4:]}",
+            "own": sender == username, "text": row["text"], "sentAt": row["sent_at"]}
+
+
+def chat_cursor(query):
+    params = parse_qs(query, keep_blank_values=True, max_num_fields=1)
+    if not params:
+        return None, None
+    direction, values = next(iter(params.items()))
+    if direction not in ("before", "after") or not re.fullmatch(r"[0-9]{1,19}", values[0]):
+        raise ValueError("invalid chat cursor")
+    cursor = int(values[0])
+    if cursor >= 2**63:
+        raise ValueError("invalid chat cursor")
+    return direction, cursor
+
+
+def chat_page(db, username, direction, cursor):
+    limit = CHAT_PAGE_SIZE + 1
+    if direction == "after":
+        rows = db.execute("SELECT * FROM admin_chat_messages WHERE id > ? ORDER BY id LIMIT ?", (cursor, limit)).fetchall()
+    elif direction == "before":
+        rows = db.execute("SELECT * FROM admin_chat_messages WHERE id < ? ORDER BY id DESC LIMIT ?", (cursor, limit)).fetchall()
+    else:
+        rows = db.execute("SELECT * FROM admin_chat_messages ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+    page = rows[:CHAT_PAGE_SIZE]
+    if direction != "after":
+        page.reverse()
+    return {"messages": [chat_message(row, username) for row in page], "hasMore": len(rows) > CHAT_PAGE_SIZE}
+
+
+def send_chat_message(db, start, username, payload):
+    text, client_id = payload.get("text"), payload.get("clientId")
+    text = text.strip() if isinstance(text, str) else ""
+    if not 1 <= len(text) <= CHAT_MESSAGE_LIMIT:
+        return response(start, "400 Bad Request", {"error": "请输入 1 至 500 个字符"})
+    if not isinstance(client_id, str) or not re.fullmatch(r"[0-9a-f]{32}", client_id):
+        raise ValueError("invalid chat message ID")
+
+    db.execute("""INSERT INTO admin_chat_messages(username, client_id, text, sent_at) VALUES(?,?,?,?)
+                  ON CONFLICT(username, client_id) DO NOTHING""", (username, client_id, text, int(time.time())))
+    row = db.execute("SELECT * FROM admin_chat_messages WHERE username=? AND client_id=?", (username, client_id)).fetchone()
+    db.commit()
+    return response(start, "200 OK", chat_message(row, username))
 
 
 def oss_avatar(db, username, storage):
@@ -506,48 +564,124 @@ def xray_stats(address, command, argument):
         return {}
 
 
+def usage_identities(devices, protocol, default):
+    configured = devices.get(protocol)
+    identities = {default: None} if default else {}
+    if isinstance(configured, dict):
+        identities.update({identity: name.strip() for identity, name in configured.items()
+                           if identity and isinstance(name, str) and name.strip()})
+    return identities
+
+
+def usage_total(values):
+    return sum(values) if values and None not in values else None
+
+
+def usage_device(protocol, identity, name, online_count, ips, upload=None, download=None):
+    # A mapped device keeps its ID across IP changes and display-name edits.
+    device_id = digest(json.dumps([protocol, identity, [] if name else ips]))
+    return {"deviceId": device_id, "protocol": protocol, "name": name, "ips": ips,
+            "online": None if online_count is None else online_count > 0,
+            "uploadBytes": upload, "downloadBytes": download}
+
+
+def xray_online_ips(address, email):
+    record = xray_stats(address, "statsonlineiplist", f"-email={email}")
+    if record.get("name") != f"user>>>{email}>>>online" or not isinstance(record.get("ips"), dict):
+        return []
+    ips = set()
+    for ip in record["ips"]:
+        try:
+            ips.add(str(ipaddress.ip_address(ip)))
+        except ValueError:
+            continue
+    return sorted(ips)
+
+
 def subscription_usage():
+    directory, _ = settings()
+    try:
+        configured = json.loads((directory / "usage-devices.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        configured = {}
+    if not isinstance(configured, dict):
+        configured = {}
+
     sources = []
+    devices = []
+    details_incomplete = False
     hysteria_url = os.environ.get("VPN_HY2_STATS_URL")
     if hysteria_url:
-        client_id = os.environ.get("VPN_HY2_STATS_ID")
+        identities = usage_identities(configured, "hysteria2", os.environ.get("VPN_HY2_STATS_ID"))
+        details_incomplete |= not identities
         secret = os.environ.get("VPN_HY2_STATS_SECRET")
         online = traffic = None
-        if client_id and secret:
+        if identities and secret:
             online = hysteria_stats(hysteria_url, "/online", secret)
             traffic = hysteria_stats(hysteria_url, "/traffic", secret)
-        counters = traffic.get(client_id, {"tx": 0, "rx": 0}) if traffic is not None else None
-        counters = counters if isinstance(counters, dict) else {}
+        counts, uploads, downloads = [], [], []
+        for identity, name in identities.items():
+            count = metric_count(online.get(identity, 0)) if online is not None else None
+            counters = traffic.get(identity, {"tx": 0, "rx": 0}) if traffic is not None else None
+            counters = counters if isinstance(counters, dict) else {}
+            upload, download = metric_count(counters.get("tx")), metric_count(counters.get("rx"))
+            counts.append(count)
+            uploads.append(upload)
+            downloads.append(download)
+            if name:
+                # Multiple clients on one identity have a shared counter.
+                device_traffic = (None, None) if count is not None and count > 1 else (upload, download)
+                devices.append(usage_device("hysteria2", identity, name, count, [], *device_traffic))
+            # The Hysteria statistics API does not report client source IPs.
+            details_incomplete |= count != 0 or (bool(name) and None in (upload, download))
         sources.append({
             "protocol": "hysteria2",
-            "onlineCount": metric_count(online.get(client_id, 0)) if online is not None else None,
-            "uploadBytes": metric_count(counters.get("tx")),
-            "downloadBytes": metric_count(counters.get("rx")),
+            "onlineCount": usage_total(counts),
+            "uploadBytes": usage_total(uploads),
+            "downloadBytes": usage_total(downloads),
         })
 
     xray_address = os.environ.get("VPN_XRAY_STATS_SERVER")
     if xray_address:
-        email = os.environ.get("VPN_XRAY_STATS_EMAIL")
-        prefix = f"user>>>{email}>>>"
-        online_name = prefix + "online"
-        online = {}
-        traffic = []
-        if email:
+        identities = usage_identities(configured, "xray", os.environ.get("VPN_XRAY_STATS_EMAIL"))
+        details_incomplete |= not identities
+        counts, uploads, downloads = [], [], []
+        all_ips = set()
+        complete_ips = True
+        for email, name in identities.items():
+            prefix = f"user>>>{email}>>>"
             online = xray_stats(xray_address, "statsonline", f"-email={email}").get("stat")
+            online_count = metric_count(online.get("value", 0)) if (
+                isinstance(online, dict) and online.get("name") == prefix + "online"
+            ) else None
             traffic = xray_stats(xray_address, "statsquery", "-pattern=" + prefix + "traffic>>>").get("stat")
-        counters = {
-            row["name"]: metric_count(row.get("value", 0))
-            for row in traffic if isinstance(row, dict) and isinstance(row.get("name"), str)
-        } if isinstance(traffic, list) else {}
+            counters = {
+                row["name"]: metric_count(row.get("value", 0))
+                for row in traffic if isinstance(row, dict) and isinstance(row.get("name"), str)
+            } if isinstance(traffic, list) else {}
+            upload = counters.get(prefix + "traffic>>>uplink")
+            download = counters.get(prefix + "traffic>>>downlink")
+            counts.append(online_count)
+            uploads.append(upload)
+            downloads.append(download)
+            ips = xray_online_ips(xray_address, email) if online_count else []
+            all_ips.update(ips)
+            complete_ips &= len(ips) == online_count
+            details_incomplete |= len(ips) != online_count or (bool(ips) and not name)
+            if name:
+                details_incomplete |= None in (upload, download)
+                devices.append(usage_device("xray", email, name, online_count, ips, upload, download))
+            else:
+                devices.extend(usage_device("xray", email, None, 1, [ip]) for ip in ips)
         sources.append({
             "protocol": "xray",
-            "onlineCount": metric_count(online.get("value", 0))
-            if isinstance(online, dict) and online.get("name") == online_name else None,
-            "uploadBytes": counters.get(prefix + "traffic>>>uplink"),
-            "downloadBytes": counters.get(prefix + "traffic>>>downlink"),
+            "onlineCount": len(all_ips) if identities and complete_ips else counts[0] if len(counts) == 1 else None,
+            "uploadBytes": usage_total(uploads),
+            "downloadBytes": usage_total(downloads),
         })
 
-    return {"sources": sources, "observedAt": int(time.time())}
+    return {"sources": sources, "devices": devices, "detailsIncomplete": details_incomplete,
+            "observedAt": int(time.time())}
 
 
 def login(environ, start, payload):
@@ -586,7 +720,7 @@ def static_file(path, start):
     if not web_root:
         return None
     root = Path(web_root).resolve()
-    if path in ("/", "/login", "/subscription", "/markdown") or path == "/examples" or path.startswith("/examples/"):
+    if path in ("/", "/login", "/subscription", "/markdown", "/chat") or path == "/examples" or path.startswith("/examples/"):
         file = root / "index.html"
     elif path.startswith("/static/") or path in ("/favicon.ico", "/manifest.json", "/robots.txt", "/logo192.png", "/logo512.png"):
         file = (root / path.lstrip("/")).resolve()
@@ -608,6 +742,150 @@ def application(environ, start):
     except Exception:
         # URLs, configuration bodies and authentication payloads are never logged.
         return response(start, "500 Internal Server Error", {"error": "服务暂时不可用，请稍后重试"})
+
+
+def usage_socket_session(cookies):
+    with connect() as db:
+        return session({"HTTP_COOKIE": cookies}, db)
+
+
+async def usage_socket(scope, receive, send, snapshot):
+    await receive()  # websocket.connect
+    headers = dict(scope["headers"])
+    cookies = headers.get(b"cookie", b"").decode("latin-1")
+    if (scope["path"] != "/api/usage/ws" or
+            headers.get(b"origin") != settings()[1].encode() or
+            not await asyncio.to_thread(usage_socket_session, cookies)):
+        await send({"type": "websocket.close", "code": 1008})
+        return
+
+    await send({"type": "websocket.accept"})
+    while True:
+        data = await snapshot()
+        if not await asyncio.to_thread(usage_socket_session, cookies):
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        try:
+            await send({"type": "websocket.send", "text": data})
+        except OSError:
+            return
+        try:
+            event = await asyncio.wait_for(receive(), timeout=USAGE_INTERVAL)
+        except asyncio.TimeoutError:
+            continue
+        if event["type"] != "websocket.disconnect":
+            await send({"type": "websocket.close", "code": 1008})
+        return
+
+
+def chat_socket_page(cookies, cursor):
+    with connect() as db:
+        auth = session({"HTTP_COOKIE": cookies}, db)
+        if auth:
+            return chat_page(db, auth["username"], "after" if cursor is not None else None, cursor)
+
+
+async def chat_socket(scope, receive, send, changed):
+    await receive()  # websocket.connect
+    headers = dict(scope["headers"])
+    cookies = headers.get(b"cookie", b"").decode("latin-1")
+    try:
+        direction, cursor = chat_cursor(scope.get("query_string", b"").decode("ascii"))
+        if direction == "before" or headers.get(b"origin") != settings()[1].encode():
+            raise ValueError("invalid chat connection")
+    except ValueError:
+        await send({"type": "websocket.close", "code": 1008})
+        return
+
+    receiver = None
+    try:
+        while True:
+            # Subscribe before reading SQLite so a write during the read also wakes this connection.
+            current_change = changed()
+            page = await asyncio.to_thread(chat_socket_page, cookies, cursor)
+            if page is None:
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            initial = receiver is None
+            if initial:
+                await send({"type": "websocket.accept"})
+                receiver = asyncio.create_task(receive())
+            if initial or page["messages"]:
+                await send({"type": "websocket.send", "text": json.dumps(page)})
+
+            catch_up = cursor is not None and page["hasMore"]
+            if page["messages"]:
+                cursor = page["messages"][-1]["id"]
+            elif cursor is None:
+                cursor = 0
+            if not catch_up and not receiver.done():
+                update = asyncio.create_task(current_change.wait())
+                try:
+                    await asyncio.wait((receiver, update), timeout=CHAT_SOCKET_RECHECK,
+                                       return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    update.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await update
+            if receiver.done():
+                if receiver.result()["type"] != "websocket.disconnect":
+                    await send({"type": "websocket.close", "code": 1008})
+                return
+    except OSError:
+        return
+    finally:
+        if receiver is not None:
+            receiver.cancel()
+            await asyncio.gather(receiver, return_exceptions=True)
+
+
+def create_asgi_app():
+    from a2wsgi import WSGIMiddleware
+
+    http_app = WSGIMiddleware(application)
+    lock = None
+    payload = None
+    sampled_at = 0
+    chat_changed = None
+
+    def chat_change_event():
+        nonlocal chat_changed
+        if chat_changed is None:
+            chat_changed = asyncio.Event()
+        return chat_changed
+
+    async def snapshot():
+        nonlocal lock, payload, sampled_at
+        if lock is None:
+            lock = asyncio.Lock()
+        async with lock:
+            if payload is None or time.monotonic() - sampled_at >= USAGE_INTERVAL:
+                payload = await asyncio.to_thread(lambda: json.dumps(subscription_usage()))
+                sampled_at = time.monotonic()
+            return payload
+
+    async def asgi_app(scope, receive, send):
+        if scope["type"] == "websocket":
+            if scope["path"] == "/api/chat/ws":
+                await chat_socket(scope, receive, send, chat_change_event)
+            else:
+                await usage_socket(scope, receive, send, snapshot)
+            return
+
+        if scope.get("path") == "/api/chat/messages" and scope.get("method") == "POST":
+            async def send_chat_response(event):
+                nonlocal chat_changed
+                if event["type"] == "http.response.start" and event["status"] == 200 and chat_changed is not None:
+                    chat_changed.set()
+                    chat_changed = asyncio.Event()
+                await send(event)
+
+            await http_app(scope, receive, send_chat_response)
+            return
+
+        await http_app(scope, receive, send)
+
+    return asgi_app
 
 
 def dispatch(environ, start):
@@ -642,6 +920,8 @@ def dispatch(environ, start):
             return avatar_response(environ, start, db, auth)
         if method == "POST":
             payload = body_json(environ)
+            if path == "/api/chat/messages":
+                return send_chat_message(db, start, auth["username"], payload)
             if path in ("/api/user/avatar/upload", "/api/user/avatar/complete"):
                 storage = avatar_storage()
                 if not storage:
@@ -651,6 +931,9 @@ def dispatch(environ, start):
                 return complete_oss_avatar_upload(start, db, auth, storage, payload.get("uploadId"))
         if path == "/api/user" and method == "GET":
             return response(start, "200 OK", user_profile(db, auth["csrf"], auth["username"]))
+        if path == "/api/chat/messages" and method == "GET":
+            direction, cursor = chat_cursor(environ.get("QUERY_STRING", ""))
+            return response(start, "200 OK", chat_page(db, auth["username"], direction, cursor))
         if path in ("/api/subscription", "/api/state") and method == "GET":
             return response(start, "200 OK", subscription_state(db))
         if path == "/api/usage" and method == "GET":
@@ -668,16 +951,14 @@ def dispatch(environ, start):
 
 if __name__ == "__main__":
     import argparse
-    from wsgiref.simple_server import WSGIRequestHandler, make_server
     parser = argparse.ArgumentParser()
     parser.add_argument("--init", action="store_true")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     initialize()
     if not args.init:
-        class QuietHandler(WSGIRequestHandler):
-            def log_message(self, *args):
-                pass
-        with make_server("127.0.0.1", args.port, application, handler_class=QuietHandler) as server:
-            print(f"Preview: http://127.0.0.1:{server.server_port}", flush=True)
-            server.serve_forever()
+        import uvicorn
+
+        uvicorn.run(create_asgi_app(), host="127.0.0.1", port=args.port, lifespan="off",
+                    ws="websockets-sansio", ws_max_size=4096, access_log=False,
+                    timeout_graceful_shutdown=5)
