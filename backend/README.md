@@ -12,6 +12,10 @@ The API listens on `127.0.0.1:8765`. `GET /healthz` returns readiness. The origi
 
 - `GET /api/user` returns the signed-in administrator's username, avatar URL, and CSRF token. `POST /api/session` returns the same profile on successful sign-in.
 - `GET /api/subscription` returns the VPN subscription link and metadata. `GET /api/state` is an alias. `POST /api/reset` returns the updated subscription after resetting its link.
-- `POST /api/user/avatar` accepts PNG and JPEG bodies up to 512 KiB and 256 × 256 pixels using the session's CSRF token. The web client encodes uploads to at most 4 KiB for the production proxy. The endpoint replaces the signed-in administrator's avatar and returns their updated profile. Avatar URLs require a valid session and serve the current account's image.
+- `GET /api/user/avatar` returns the signed-in administrator's current avatar. Stored SQLite avatars stay readable after OSS is enabled.
+- `POST /api/user/avatar/upload` issues a five-minute OSS form and upload ID for the current session. The browser sends the image to OSS and passes the upload ID to `POST /api/user/avatar/complete`. The backend checks the uploaded PNG and saves its OSS object key in the administrator profile. Both API requests require the session's CSRF token.
+- With OSS configuration absent, `POST /api/user/avatar` accepts PNG and JPEG bodies using the session's CSRF token and saves them in SQLite. The web client encodes these uploads to at most 4 KiB for the production proxy.
+
+To enable OSS, set `VPN_OSS_BUCKET`, `VPN_OSS_REGION`, and `VPN_OSS_ROLE_NAME` in the backend environment. Set `VPN_OSS_DOMAIN` if the bucket uses a custom HTTPS hostname. For standalone development with temporary credentials, supply `ALIBABA_CLOUD_ACCESS_KEY_ID`, `ALIBABA_CLOUD_ACCESS_KEY_SECRET`, and `ALIBABA_CLOUD_SECURITY_TOKEN` in the backend environment. Follow the [deployment configuration](../DEPLOYMENT.md#avatar-storage-on-alibaba-cloud-oss) for the bucket's access and lifecycle policies.
 
 To connect the frontend, follow its [API target instructions](../frontend/README.md). Run backend tests with `python3 -m unittest discover -s tests -v`. The WSGI entry point for deployment is `server:application`.

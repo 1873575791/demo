@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from 
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import Brand from "../Brand";
 import { request } from "./api";
-import { avatarTypes, prepareAvatar } from "./avatar";
+import { avatarTypes, prepareAvatar, uploadAvatarToOss } from "./avatar";
 import SubscriptionUsage from "./SubscriptionUsage";
 
 const MarkdownViewer = lazy(() => import("./MarkdownViewer"));
@@ -520,8 +520,10 @@ export default function Console() {
     if (pending) return;
     setPending("avatar");
     try {
-      const image = await prepareAvatar(file);
-      const updated = await request("/api/user/avatar", { file: image, csrf: profile.csrf });
+      const { avatarUpload, csrf } = profile;
+      const updated = avatarUpload === "oss"
+        ? await uploadAvatarToOss(await prepareAvatar(file, { oss: true }), csrf)
+        : await request("/api/user/avatar", { file: await prepareAvatar(file), csrf });
       setProfile((current) => (current?.csrf === profile.csrf ? updated : current));
     } catch (error) {
       if (error.status === 401) onSessionExpired();

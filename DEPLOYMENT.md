@@ -76,6 +76,31 @@ EnvironmentFile=-/etc/vpn-console-usage.env
 
 The dashboard refreshes every 15 seconds while it is open. Traffic is upload plus download from the node counters for the configured subscription identities. It starts when node counting is enabled and resets when the node counters reset. Rotating the Clash download link leaves the existing node identities and their counters in place.
 
+## Avatar storage on Alibaba Cloud OSS
+
+Use a private OSS bucket. Attach a RAM role to the ECS instance with `oss:PutObject` and `oss:GetObject` under `avatar-uploads/` and `avatars/`, and `oss:DeleteObject` under `avatars/` for replaced avatars. The application retrieves temporary credentials through ECS IMDSv2. [ECS instance metadata](https://help.aliyun.com/en/ecs/user-guide/view-instance-metadata/)
+
+Allow `POST` from `https://zmlproxy.icu` in the bucket's CORS rules. Configure a one-day expiration rule for the `avatar-uploads/` prefix. The `avatars/` prefix stores confirmed avatars. [OSS CORS rules](https://help.aliyun.com/zh/oss/user-guide/configure-cross-origin-resource-sharing/)
+
+Set the following values in `/etc/vpn-console-oss.env` using the bucket and RAM role assigned to this deployment.
+
+```ini
+VPN_OSS_BUCKET=your-private-bucket
+VPN_OSS_REGION=cn-hangzhou
+VPN_OSS_ROLE_NAME=your-ecs-role
+```
+
+When OSS restricts the bucket's default public endpoint, bind a custom domain with an HTTPS certificate and set `VPN_OSS_DOMAIN` to the hostname, such as `avatars.zmlproxy.icu`. [OSS public endpoint restrictions](https://help.aliyun.com/zh/oss/publicendpointforbidden-error-when-upload-object)
+
+Reference the file from a `vpn-console` systemd drop-in and restart the service after deploying the OSS-capable release.
+
+```ini
+[Service]
+EnvironmentFile=/etc/vpn-console-oss.env
+```
+
+Verify the setup by uploading an avatar in the browser, refreshing the page, and confirming that the new image still appears. Accounts with existing SQLite avatars keep displaying them until they upload a replacement.
+
 ## Automatic deployment
 
 1. Every push to `main` (and manual workflow dispatch) starts GitHub Actions.

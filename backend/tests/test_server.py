@@ -41,6 +41,8 @@ class ConsoleTests(unittest.TestCase):
             "VPN_ADMIN_PASSWORD_HASH": self.encoded,
             "VPN_HY2_STATS_URL": "",
             "VPN_XRAY_STATS_SERVER": "",
+            "VPN_OSS_BUCKET": "",
+            "VPN_OSS_REGION": "",
         })
         self.env.start()
         server.initialize()
@@ -157,6 +159,76 @@ class ConsoleTests(unittest.TestCase):
                                    csrf=second["csrf"], content_type="image/png")["status"], 200)
         self.assertEqual(self.call(path, cookie=second_cookie)["body"], first_image)
         self.assertEqual(self.call(path)["body"], replacement)
+
+    def test_oss_upload_checks_session_and_keeps_existing_avatar_until_confirmation(self):
+        path = "/api/user/avatar"
+        avatar = png_pixel(b"\x11\x22\x33")
+        profile = self.login()
+        local = self.call(path, "POST", raw=avatar, content_type="image/png", csrf=profile["csrf"])
+        self.assertEqual(local["status"], 200)
+        original = json.loads(local["body"])["avatarUrl"]
+        config = {
+            "VPN_OSS_BUCKET": "fixture-avatars", "VPN_OSS_REGION": "cn-hangzhou",
+            "VPN_OSS_DOMAIN": "avatars.example.test",
+            "ALIBABA_CLOUD_ACCESS_KEY_ID": "fixture-id", "ALIBABA_CLOUD_ACCESS_KEY_SECRET": "fixture-secret",
+            "ALIBABA_CLOUD_SECURITY_TOKEN": "fixture-token",
+        }
+        objects = {}
+
+        def object_request(method, key, body=None):
+            if method == "GET":
+                return objects.get(key)
+            if method == "PUT":
+                objects[key] = body
+            if method == "DELETE":
+                objects.pop(key, None)
+
+        with patch.dict(os.environ, config), patch.object(server.OssAvatarStorage, "object_request", side_effect=object_request):
+            origin = "https://avatars.example.test"
+            csp = self.call("/login")["headers"]["Content-Security-Policy"]
+            self.assertIn(f"connect-src 'self' {origin};", csp)
+            self.assertEqual(json.loads(self.call("/api/user")["body"])["avatarUpload"], "oss")
+            self.assertEqual(self.call(path, "POST", raw=avatar, content_type="image/png", csrf=profile["csrf"])["status"], 409)
+            self.assertEqual(self.call(path + "/upload", "POST", {}, cookie="")["status"], 401)
+            self.assertEqual(self.call(path + "/upload", "POST", {})["status"], 403)
+            issued = self.call(path + "/upload", "POST", {}, csrf=profile["csrf"])
+            self.assertEqual(issued["status"], 200)
+            form = json.loads(issued["body"])
+            self.assertEqual(form["url"], origin + "/")
+            fields = form["fields"]
+            policy = json.loads(base64.b64decode(fields["policy"]))
+            self.assertIn(["eq", "$key", fields["key"]], policy["conditions"])
+            self.assertIn(["eq", "$content-type", "image/png"], policy["conditions"])
+            self.assertIn(["content-length-range", 1, server.MAX_AVATAR_BYTES], policy["conditions"])
+            self.assertNotIn(profile["username"], fields["key"])
+            self.assertNotIn(b"fixture-secret", issued["body"])
+            complete = {"uploadId": form["uploadId"]}
+
+            no_object = self.call(path + "/complete", "POST", complete, csrf=profile["csrf"])
+            self.assertEqual(no_object["status"], 409)
+            objects[fields["key"]] = b"invalid avatar"
+            self.assertEqual(self.call(path + "/complete", "POST", complete, csrf=profile["csrf"])["status"], 400)
+            self.assertEqual(json.loads(self.call("/api/user")["body"])["avatarUrl"], original)
+            objects[fields["key"]] = avatar
+
+            first_cookie = self.cookie
+            second = self.login()
+            self.assertEqual(self.call(path + "/complete", "POST", complete, csrf=second["csrf"])["status"], 409)
+            self.cookie = first_cookie
+            updated = self.call(path + "/complete", "POST", complete, csrf=profile["csrf"])
+            self.assertEqual(updated["status"], 200)
+            self.assertNotEqual(json.loads(updated["body"])["avatarUrl"], original)
+            self.assertEqual(self.call(path)["body"], avatar)
+            self.assertEqual(self.call(path + "/complete", "POST", complete, csrf=profile["csrf"])["body"], updated["body"])
+
+            replacement = png_pixel(b"\xaa\xbb\xcc")
+            new_form = json.loads(self.call(path + "/upload", "POST", {}, csrf=profile["csrf"])["body"])
+            objects[new_form["fields"]["key"]] = replacement
+            update = self.call(path + "/complete", "POST", {"uploadId": new_form["uploadId"]}, csrf=profile["csrf"])
+            self.assertEqual(update["status"], 200)
+            self.assertEqual(self.call(path)["body"], replacement)
+            self.assertEqual([value for key, value in objects.items() if key.startswith("avatars/")], [replacement])
+            self.assertEqual(self.call(path + "/complete", "POST", complete, csrf=profile["csrf"])["status"], 409)
 
     def test_additional_accounts_cannot_override_primary(self):
         accounts = self.root / "runtime" / "admin-accounts.json"

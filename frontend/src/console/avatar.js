@@ -1,8 +1,11 @@
+import { request } from "./api";
+
 export const avatarTypes = ["image/jpeg", "image/png", "image/webp"];
 
 const maxUploadBytes = 4 * 1024; // Request-body budget for the production proxy.
+const maxOssUploadBytes = 512 * 1024;
 
-export async function prepareAvatar(file) {
+export async function prepareAvatar(file, { oss = false } = {}) {
   if (!avatarTypes.includes(file.type)) {
     throw new Error("请选择 JPG、PNG 或 WebP 图片。");
   }
@@ -36,7 +39,8 @@ export async function prepareAvatar(file) {
     if (context) {
       draw(256);
       const png = await encode("image/png");
-      if (png && png.size <= maxUploadBytes) return png;
+      if (png && png.size <= (oss ? maxOssUploadBytes : maxUploadBytes)) return png;
+      if (oss) throw new Error("无法生成符合 OSS 上传大小限制的头像，请重新选择图片。");
 
       for (const size of [160, 128, 96, 64, 32]) {
         draw(size, true);
@@ -54,4 +58,15 @@ export async function prepareAvatar(file) {
   } finally {
     bitmap.close();
   }
+}
+
+export async function uploadAvatarToOss(image, csrf) {
+  const { url, fields, uploadId } = await request("/api/user/avatar/upload", { data: {}, csrf });
+  const form = new FormData();
+  for (const [name, value] of Object.entries(fields)) form.append(name, value);
+  form.append("file", image, "avatar.png");
+
+  const response = await fetch(url, { method: "POST", body: form, credentials: "omit", redirect: "error" });
+  if (!response.ok) throw new Error("头像上传到 OSS 失败，请重新选择图片。");
+  return request("/api/user/avatar/complete", { data: { uploadId }, csrf });
 }
