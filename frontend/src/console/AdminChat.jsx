@@ -277,12 +277,22 @@ export default function AdminChat({ csrf, onSessionExpired }) {
           id="chat-message"
           className="ui-input"
           ref={composer}
-          rows={2}
+          rows={4}
           maxLength={messageLimit}
           placeholder="给其他管理员留言"
           value={draft}
           readOnly={sending}
           onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            // Enter sends; Shift+Enter keeps the newline. Ignore IME confirmation.
+            if (
+              event.key === "Enter" &&
+              !event.shiftKey &&
+              !event.nativeEvent.isComposing
+            ) {
+              send(event);
+            }
+          }}
         />
         {sendError && (
           <p role="alert" className="admin-chat-error">
@@ -290,6 +300,9 @@ export default function AdminChat({ csrf, onSessionExpired }) {
           </p>
         )}
         <div className="admin-chat-actions">
+          <span className="admin-chat-shortcuts">
+            Enter 发送 · Shift + Enter 换行
+          </span>
           <span>
             {draft.length} / {messageLimit}
           </span>

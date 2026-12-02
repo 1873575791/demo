@@ -257,6 +257,48 @@ test("opens the admin chat after signing in and receives live messages without d
   }
 });
 
+test("sends the draft on Enter and keeps Shift+Enter as a newline", async () => {
+  const browserCrypto = global.crypto;
+  global.crypto = { getRandomValues: (bytes) => bytes.fill(42) };
+  const ok = (data) => ({ ok: true, json: async () => data });
+  const sent = {
+    id: 9,
+    sender: "180****0001",
+    own: true,
+    text: "第一行\n第二行",
+    sentAt: 1700000000,
+  };
+  let posts = 0;
+  global.fetch = jest.fn(async (url, { method, body } = {}) => {
+    if (url === "/api/user") return ok(profile);
+    if (url === "/api/chat/messages" && method === "POST") {
+      posts += 1;
+      expect(JSON.parse(body).text).toBe("第一行\n第二行");
+      return ok(sent);
+    }
+    return ok({ messages: [], hasMore: false });
+  });
+  open("/chat");
+  const composer = await screen.findByLabelText("消息");
+  expect(composer).toHaveAttribute("rows", "4");
+  expect(
+    screen.getByText("Enter 发送 · Shift + Enter 换行"),
+  ).toBeInTheDocument();
+  fireEvent.change(composer, { target: { value: "第一行" } });
+  fireEvent.keyDown(composer, { key: "Enter", shiftKey: true });
+  expect(posts).toBe(0);
+  fireEvent.change(composer, { target: { value: "第一行\n第二行" } });
+  fireEvent.keyDown(composer, { key: "Enter" });
+  try {
+    const log = screen.getByRole("log", { name: "聊天消息" });
+    await within(log).findByText("第一行 第二行");
+    expect(posts).toBe(1);
+    expect(composer).toHaveValue("");
+  } finally {
+    global.crypto = browserCrypto;
+  }
+});
+
 test("dismisses the account menu with Escape or a click outside", async () => {
   mockDashboard();
   open("/subscription");
