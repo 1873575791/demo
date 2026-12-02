@@ -4,7 +4,10 @@ import { request } from "./api";
 const messagesPath = "/api/chat/messages";
 const handshakeTimeout = 5000;
 const messageLimit = 500;
-const timestamp = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
+const timestamp = new Intl.DateTimeFormat("zh-CN", {
+  dateStyle: "short",
+  timeStyle: "short",
+});
 const connectionLabels = {
   connecting: "正在连接",
   connected: "实时连接",
@@ -14,7 +17,9 @@ const connectionLabels = {
 function mergeMessages(current, incoming) {
   const messages = new Map(current.map((message) => [message.id, message]));
   incoming.forEach((message) => messages.set(message.id, message));
-  return Array.from(messages.values()).sort((left, right) => left.id - right.id);
+  return Array.from(messages.values()).sort(
+    (left, right) => left.id - right.id,
+  );
 }
 
 export default function AdminChat({ csrf, onSessionExpired }) {
@@ -51,7 +56,8 @@ export default function AdminChat({ csrf, onSessionExpired }) {
         setHasOlder(page.hasMore);
         setLoaded(true);
       }
-      if (incoming.length) setMessages((current) => mergeMessages(current, incoming));
+      if (incoming.length)
+        setMessages((current) => mergeMessages(current, incoming));
       // A POST can arrive before earlier messages. Only move the cursor for received pages.
       latest = Math.max(latest ?? 0, incoming[incoming.length - 1]?.id ?? 0);
     }
@@ -139,7 +145,9 @@ export default function AdminChat({ csrf, onSessionExpired }) {
     setLoadingOlder(true);
     setHistoryError("");
     try {
-      const page = await request(`${messagesPath}?before=${messages[0].id}`, { signal });
+      const page = await request(`${messagesPath}?before=${messages[0].id}`, {
+        signal,
+      });
       if (signal.aborted) return;
       if (page.messages.length) {
         historyScrollHeight.current = log.current.scrollHeight;
@@ -165,10 +173,16 @@ export default function AdminChat({ csrf, onSessionExpired }) {
     try {
       if (sendAttempt.current?.text !== text) {
         const bytes = crypto.getRandomValues(new Uint8Array(16));
-        const clientId = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+        const clientId = Array.from(bytes, (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join("");
         sendAttempt.current = { text, clientId };
       }
-      const message = await request(messagesPath, { data: sendAttempt.current, csrf, signal });
+      const message = await request(messagesPath, {
+        data: sendAttempt.current,
+        csrf,
+        signal,
+      });
       if (signal.aborted) return;
       sendAttempt.current = null;
       followsLatest.current = true;
@@ -187,8 +201,14 @@ export default function AdminChat({ csrf, onSessionExpired }) {
   return (
     <section className="ui-panel admin-chat" aria-labelledby="chat-title">
       <header className="admin-chat-header">
-        <h1 id="chat-title" className="ui-section-title">管理员聊天室</h1>
-        <span role="status" className="admin-chat-connection" data-state={connection}>
+        <h1 id="chat-title" className="ui-section-title">
+          管理员聊天室
+        </h1>
+        <span
+          role="status"
+          className="admin-chat-connection"
+          data-state={connection}
+        >
           {connectionLabels[connection]}
         </span>
       </header>
@@ -199,26 +219,44 @@ export default function AdminChat({ csrf, onSessionExpired }) {
         tabIndex={0}
         ref={log}
         onScroll={({ currentTarget }) => {
-          followsLatest.current = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight < 48;
+          followsLatest.current =
+            currentTarget.scrollHeight -
+              currentTarget.scrollTop -
+              currentTarget.clientHeight <
+            48;
         }}
       >
         {hasOlder && (
           <div className="admin-chat-history">
-            <button type="button" className="ui-button ui-button-secondary" onClick={loadOlder} disabled={loadingOlder}>
+            <button
+              type="button"
+              className="ui-button ui-button-secondary"
+              onClick={loadOlder}
+              disabled={loadingOlder}
+            >
               {loadingOlder ? "正在加载…" : "加载更早消息"}
             </button>
           </div>
         )}
-        {historyError && <p role="alert" className="admin-chat-error">{historyError}</p>}
+        {historyError && (
+          <p role="alert" className="admin-chat-error">
+            {historyError}
+          </p>
+        )}
         {messages.length ? (
           <ol className="admin-chat-messages">
             {messages.map(({ id, sender, own, text, sentAt }) => {
               const sent = new Date(sentAt * 1000);
               return (
-                <li key={id} className={`admin-chat-message${own ? " admin-chat-own-message" : ""}`}>
+                <li
+                  key={id}
+                  className={`admin-chat-message${own ? " admin-chat-own-message" : ""}`}
+                >
                   <div className="admin-chat-message-meta">
                     <span>{own ? "我" : sender}</span>
-                    <time dateTime={sent.toISOString()}>{timestamp.format(sent)}</time>
+                    <time dateTime={sent.toISOString()}>
+                      {timestamp.format(sent)}
+                    </time>
                   </div>
                   <p>{text}</p>
                 </li>
@@ -226,11 +264,15 @@ export default function AdminChat({ csrf, onSessionExpired }) {
             })}
           </ol>
         ) : (
-          <p className="admin-chat-empty">{loaded ? "暂无消息" : "正在读取消息…"}</p>
+          <p className="admin-chat-empty">
+            {loaded ? "暂无消息" : "正在读取消息…"}
+          </p>
         )}
       </div>
       <form className="admin-chat-composer" onSubmit={send}>
-        <label className="ui-label" htmlFor="chat-message">消息</label>
+        <label className="ui-label" htmlFor="chat-message">
+          消息
+        </label>
         <textarea
           id="chat-message"
           className="ui-input"
@@ -242,10 +284,20 @@ export default function AdminChat({ csrf, onSessionExpired }) {
           readOnly={sending}
           onChange={(event) => setDraft(event.target.value)}
         />
-        {sendError && <p role="alert" className="admin-chat-error">{sendError}</p>}
+        {sendError && (
+          <p role="alert" className="admin-chat-error">
+            {sendError}
+          </p>
+        )}
         <div className="admin-chat-actions">
-          <span>{draft.length} / {messageLimit}</span>
-          <button className="ui-button ui-button-primary" type="submit" disabled={!draft.trim() || sending}>
+          <span>
+            {draft.length} / {messageLimit}
+          </span>
+          <button
+            className="ui-button ui-button-primary"
+            type="submit"
+            disabled={!draft.trim() || sending}
+          >
             {sending ? "发送中…" : "发送"}
           </button>
         </div>
