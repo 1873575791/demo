@@ -38,6 +38,18 @@ The password helper prompts twice with hidden input, writes only a salted PBKDF2
 
 The administrator password is a server setting. Pushing new code never resets it. The real subscription YAML/JSON, tokens, SQLite state, environment files, SMTP settings and VPN keys must remain outside Git.
 
+## Add an administrator
+
+After deploying a release that supports multiple administrators, run the password helper on the server with the new administrator's 11-digit phone number:
+
+```sh
+sudo python3 /opt/vpn-console/current/backend/configure_admin.py --username 18000000000
+```
+
+Enter the same password twice at the hidden prompts. A successful addition prints `Additional administrator configured. Existing administrator preserved.` Additional accounts are stored as salted password hashes in `/var/lib/vpn-console/admin-accounts.json`, outside Git and the public web directory. No service restart is needed for an additional account.
+
+Administrators use the same login page and manage the same subscription. Run the helper again with the same username to change that account's password; the other administrator accounts and their sessions remain valid. The original administrator continues to use `/etc/vpn-console-admin.env` and requires a service restart after changing its password.
+
 ## Subscription usage metrics
 
 Connect each node that appears in this subscription to the console. The backend reads the nodes on loopback and returns only aggregate counts and byte totals to the signed-in administrator. The client counts from Hysteria 2 and the source IP counts from Xray are shown separately. The same device can appear on both nodes, and multiple devices can share an IP address.

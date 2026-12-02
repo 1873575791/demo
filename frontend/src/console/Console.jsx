@@ -54,7 +54,7 @@ export function Login({ onLogin, notify }) {
         <h1 id="login-title" className="ui-title">
           登录订阅管理台
         </h1>
-        <p className="ui-description">使用管理员密码登录，管理你的私人订阅。</p>
+        <p className="ui-description">使用管理员手机号和密码登录，管理你的私人订阅。</p>
         <form onSubmit={submit} className="mt-8 space-y-5">
           <div>
             <label htmlFor="username" className="ui-label">
