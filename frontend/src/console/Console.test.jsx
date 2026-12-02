@@ -142,7 +142,7 @@ test("opens the admin chat after signing in and receives live messages without d
       return ok(reply);
     }
     if (url === `${path}?before=2`) return ok({ messages: [earlier], hasMore: false });
-    if (url === `${path}?after=4`) return ok({ messages: [missed], hasMore: false });
+    if (url === path) return ok({ messages: [recent], hasMore: true });
     return ok({ messages: [], hasMore: false });
   });
 
@@ -157,8 +157,10 @@ test("opens the admin chat after signing in and receives live messages without d
     const log = screen.getByRole("log", { name: "聊天消息" });
     const socket = await socketAt(0);
     expect(socket.url.href).toBe("ws://localhost/api/chat/ws");
-    pushSnapshot(socket, { messages: [recent], hasMore: true });
+    // History arrives once over HTTP; the WebSocket snapshot must not duplicate it.
     await within(log).findByText(recent.text);
+    pushSnapshot(socket, { messages: [recent], hasMore: true });
+    expect(within(log).getAllByText(recent.text)).toHaveLength(1);
     expect(screen.getByRole("status")).toHaveTextContent("实时连接");
     fireEvent.click(within(log).getByRole("button", { name: "加载更早消息" }));
     await within(log).findByText(earlier.text);
@@ -183,12 +185,15 @@ test("opens the admin chat after signing in and receives live messages without d
     expect(within(log).getAllByText(reply.text)).toHaveLength(1);
 
     await act(async () => { socket.onclose({ code: 1006 }); });
-    expect(screen.getByRole("status")).toHaveTextContent("备用同步");
-    expect(within(log).getByText(missed.text)).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("正在重连");
+    expect(global.fetch).not.toHaveBeenCalledWith(expect.stringContaining("?after="), expect.anything());
     act(() => jest.advanceTimersByTime(1000));
-    expect(sockets[1].url.href).toBe("ws://localhost/api/chat/ws?after=5");
-    pushSnapshot(sockets[1], { messages: [], hasMore: false });
+    expect(sockets[1].url.href).toBe("ws://localhost/api/chat/ws?after=4");
+    pushSnapshot(sockets[1], { messages: [missed], hasMore: false });
+    expect(within(log).getByText(missed.text)).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("实时连接");
+    const historyGets = global.fetch.mock.calls.filter(([url, options]) => url === path && options.method === "GET");
+    expect(historyGets).toHaveLength(1);
   } finally {
     global.crypto = browserCrypto;
     jest.useRealTimers();

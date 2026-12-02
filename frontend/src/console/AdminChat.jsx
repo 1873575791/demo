@@ -2,14 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { request } from "./api";
 
 const messagesPath = "/api/chat/messages";
-const pollInterval = 2000;
 const handshakeTimeout = 5000;
 const messageLimit = 500;
 const timestamp = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
 const connectionLabels = {
   connecting: "正在连接",
   connected: "实时连接",
-  fallback: "备用同步",
   retrying: "正在重连",
 };
 
@@ -45,8 +43,6 @@ export default function AdminChat({ csrf, onSessionExpired }) {
     let handshakeTimer;
     let reconnectTimer;
     let reconnectDelay = 1000;
-    let fallback;
-    let fallbackTimer;
 
     function receivePage(page) {
       const initial = latest === null;
@@ -58,31 +54,18 @@ export default function AdminChat({ csrf, onSessionExpired }) {
       if (incoming.length) setMessages((current) => mergeMessages(current, incoming));
       // A POST can arrive before earlier messages. Only move the cursor for received pages.
       latest = Math.max(latest ?? 0, incoming[incoming.length - 1]?.id ?? 0);
-      return !initial && page.hasMore;
     }
 
-    async function poll(pollSignal) {
-      let delay = pollInterval;
+    // History loads once over HTTP; every later update comes from the WebSocket.
+    async function loadHistory() {
       try {
-        const page = await request(latest === null ? messagesPath : `${messagesPath}?after=${latest}`, { signal: pollSignal });
-        if (pollSignal.aborted) return;
-        if (receivePage(page)) delay = 0;
-        setConnection("fallback");
+        const page = await request(messagesPath, { signal });
+        if (!signal.aborted) receivePage(page);
       } catch (error) {
-        if (pollSignal.aborted) return;
-        if (error.status === 401) {
-          onSessionExpired();
-          return;
-        }
-        setConnection("retrying");
+        if (signal.aborted) return;
+        if (error.status === 401) onSessionExpired();
+        else setHistoryError(error.message);
       }
-      fallbackTimer = setTimeout(() => poll(pollSignal), delay);
-    }
-
-    function stopFallback() {
-      fallback?.abort();
-      fallback = null;
-      clearTimeout(fallbackTimer);
     }
 
     function reconnect(event) {
@@ -90,15 +73,10 @@ export default function AdminChat({ csrf, onSessionExpired }) {
       if (socket) socket.onmessage = null;
       if (signal.aborted) return;
       if (event?.code === 1008) {
-        stopFallback();
         onSessionExpired();
         return;
       }
-      if (!fallback) {
-        setConnection("retrying");
-        fallback = new AbortController();
-        poll(fallback.signal);
-      }
+      setConnection("retrying");
       reconnectTimer = setTimeout(connect, reconnectDelay);
       reconnectDelay = Math.min(reconnectDelay * 2, 15000);
     }
@@ -106,8 +84,7 @@ export default function AdminChat({ csrf, onSessionExpired }) {
     function connect() {
       const url = new URL("/api/chat/ws", window.location.href);
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-      const cursor = latest;
-      if (cursor !== null) url.searchParams.set("after", cursor);
+      if (latest !== null) url.searchParams.set("after", latest);
       try {
         socket = new WebSocket(url);
       } catch {
@@ -126,25 +103,16 @@ export default function AdminChat({ csrf, onSessionExpired }) {
         }
         if (!Array.isArray(page?.messages)) return;
         clearTimeout(handshakeTimer);
-        if (cursor === null && latest !== null && fallback) {
-          // The fallback loaded history during this handshake. Resume from its cursor.
-          socket.onclose = null;
-          socket.onmessage = null;
-          socket.close();
-          connect();
-          return;
-        }
-        stopFallback();
         reconnectDelay = 1000;
         receivePage(page);
         setConnection("connected");
       };
     }
 
+    loadHistory();
     connect();
     return () => {
       active.abort();
-      stopFallback();
       clearTimeout(handshakeTimer);
       clearTimeout(reconnectTimer);
       if (socket) {
@@ -239,9 +207,9 @@ export default function AdminChat({ csrf, onSessionExpired }) {
             <button type="button" className="ui-button ui-button-secondary" onClick={loadOlder} disabled={loadingOlder}>
               {loadingOlder ? "正在加载…" : "加载更早消息"}
             </button>
-            {historyError && <p role="alert" className="admin-chat-error">{historyError}</p>}
           </div>
         )}
+        {historyError && <p role="alert" className="admin-chat-error">{historyError}</p>}
         {messages.length ? (
           <ol className="admin-chat-messages">
             {messages.map(({ id, sender, own, text, sentAt }) => {
