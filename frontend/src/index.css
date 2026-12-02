@@ -826,13 +826,16 @@ code {
   margin-top: 0.85rem;
 }
 
-.usage-grid {
+.usage-board {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  grid-template-columns: minmax(0, 1fr) minmax(15rem, 21rem);
   gap: 0.85rem;
+  align-items: stretch;
 }
 
-.usage-metric {
+.usage-chart-card {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   padding: 1rem 1.15rem;
   border: 1px solid var(--ui-line);
@@ -840,9 +843,181 @@ code {
   background: var(--ui-background);
 }
 
-.usage-metric h3 {
-  font-weight: 700;
+.usage-chart-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem 0.85rem;
+  margin-bottom: 0.75rem;
 }
+
+.usage-chart-rates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.85rem;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-rate-up {
+  color: #2563eb;
+}
+.usage-rate-down {
+  color: #0d9488;
+}
+
+.usage-chart-legend {
+  display: flex;
+  gap: 0.75rem;
+  color: var(--ui-muted);
+  font-size: 0.8125rem;
+}
+
+.usage-chart-legend span::before {
+  content: "";
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-right: 0.35rem;
+  border-radius: 50%;
+}
+.usage-legend-up::before {
+  background: #2563eb;
+}
+.usage-legend-down::before {
+  background: #0d9488;
+}
+
+.usage-chart {
+  display: flex;
+  flex: 1;
+  gap: 0.6rem;
+  min-height: 14rem;
+}
+
+.usage-chart-y {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding-bottom: 1.4rem;
+  text-align: right;
+  color: var(--ui-muted);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-chart-plot {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.usage-chart-plot svg {
+  display: block;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+}
+
+.usage-chart-grid {
+  stroke: var(--ui-line);
+  stroke-dasharray: 3 4;
+}
+
+.usage-line-up,
+.usage-line-down {
+  fill: none;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+.usage-line-up {
+  stroke: #2563eb;
+}
+.usage-line-down {
+  stroke: #0d9488;
+}
+.usage-area-up {
+  fill: #2563eb2b;
+}
+.usage-area-down {
+  fill: #0d948824;
+}
+
+.usage-chart-x {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 0.4rem;
+  color: var(--ui-muted);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+.usage-card {
+  min-width: 0;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--ui-line);
+  border-radius: 12px;
+  background: var(--ui-background);
+}
+
+.usage-card-wide {
+  grid-column: 1 / -1;
+}
+
+.usage-card-label {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--ui-muted);
+  font-size: 0.8125rem;
+  font-weight: 650;
+}
+
+.usage-card-label svg {
+  width: 0.95rem;
+  height: 0.95rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.usage-card-value {
+  margin-top: 0.4rem;
+  font-size: 1.3rem;
+  overflow-wrap: anywhere;
+}
+
+.usage-card .usage-readings {
+  margin-block: 0.45rem 0;
+}
+.usage-card .usage-note {
+  margin-top: 0.4rem;
+}
+
+.usage-board-note {
+  margin-top: 0.7rem;
+}
+
+@media (max-width: 60rem) {
+  .usage-board {
+    grid-template-columns: 1fr;
+  }
+  .usage-chart {
+    min-height: 12rem;
+  }
+}
+
 .usage-readings {
   margin-block: 0.55rem;
 }
@@ -856,7 +1031,7 @@ code {
 }
 
 .usage-readings dd,
-.usage-total {
+.usage-card-value {
   font-weight: 750;
   font-variant-numeric: tabular-nums;
 }
@@ -864,18 +1039,6 @@ code {
   color: var(--ui-muted);
   line-height: 1.55;
   font-size: 0.8125rem;
-}
-.usage-total {
-  margin-top: 0.35rem;
-  font-size: clamp(1.35rem, 3vw, 1.8rem);
-}
-.usage-directions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.25rem 0.75rem;
-  margin-block: 0.3rem 0.55rem;
-  color: var(--ui-muted);
-  font-size: 0.875rem;
 }
 
 .guide-steps {

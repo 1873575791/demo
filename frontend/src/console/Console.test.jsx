@@ -413,6 +413,10 @@ test("updates usage and the open device table from WebSocket snapshots", async (
   expect(within(panel).getByText("0 台客户端")).toBeInTheDocument();
   expect(within(panel).getByText("暂不可用")).toBeInTheDocument();
   expect(within(panel).getByText("4 KiB")).toBeInTheDocument();
+  expect(within(panel).getByText("累计流量")).toBeInTheDocument();
+  expect(
+    within(panel).getByRole("img", { name: "节点上传下载速度曲线" }),
+  ).toBeInTheDocument();
   expect(within(panel).getByText(/部分节点暂无数据/)).toBeInTheDocument();
   expect(global.fetch).not.toHaveBeenCalledWith(
     "/api/usage",
@@ -447,7 +451,14 @@ test("updates usage and the open device table from WebSocket snapshots", async (
   };
   const liveUsage = {
     ...usage,
+    observedAt: 1700000001,
     sources: [
+      {
+        protocol: "hysteria2",
+        onlineCount: 0,
+        uploadBytes: 2048,
+        downloadBytes: 3072,
+      },
       {
         protocol: "xray",
         onlineCount: 1,
@@ -459,17 +470,24 @@ test("updates usage and the open device table from WebSocket snapshots", async (
   };
   pushSnapshot(socket, liveUsage);
   expect(within(panel).getByText("1 个来源 IP")).toBeInTheDocument();
+  // Speed = counter delta over elapsed seconds, in the chart header and cards.
+  expect(within(panel).getByText("↑ 1 KiB/s")).toBeInTheDocument();
+  expect(within(panel).getByText("↓ 0 B/s")).toBeInTheDocument();
+  const speedCard = within(panel).getByText("上传速度").closest(".usage-card");
+  expect(within(speedCard).getByText("1 KiB/s")).toBeInTheDocument();
   const table = within(dialog).getByRole("table");
   const laptopRow = within(table).getByRole("row", { name: /笔记本/ });
   expect(within(laptopRow).getByText("192.0.2.1")).toBeInTheDocument();
   expect(within(laptopRow).getByText("6 KiB")).toBeInTheDocument();
-  const phoneRow = within(table).getByRole("row", { name: /手机/ });
-  expect(within(phoneRow).getByText("离线")).toBeInTheDocument();
-  expect(within(phoneRow).getByText("0 B")).toBeInTheDocument();
-  expect(within(phoneRow).getAllByText("未知")).toHaveLength(3);
+  // Offline devices stay out of the details table.
+  expect(
+    within(table).queryByRole("row", { name: /手机/ }),
+  ).not.toBeInTheDocument();
+  expect(within(table).getAllByRole("row")).toHaveLength(2);
 
   pushSnapshot(socket, {
     ...liveUsage,
+    observedAt: 1700000002,
     devices: [phone, { ...laptop, ips: ["192.0.2.2"], downloadBytes: 8192 }],
   });
   expect(within(table).getByRole("row", { name: /笔记本/ })).toBe(laptopRow);
