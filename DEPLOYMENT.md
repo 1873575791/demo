@@ -103,7 +103,7 @@ Add the following drop-in with `sudo systemctl edit vpn-console`, then run `sudo
 EnvironmentFile=-/etc/vpn-console-usage.env
 ```
 
-The backend sends a WebSocket snapshot when the dashboard connects and samples the nodes every 15 seconds while it is open. Traffic is upload plus download from the node counters for the configured identities. It starts when node counting is enabled and resets when the node counters reset. Rotating the Clash download link leaves the existing node identities and their counters in place.
+The backend sends a WebSocket snapshot when the dashboard connects and samples the nodes every second while it is open. All connected dashboards share one sample per second. Traffic is upload plus download from the node counters for the configured identities. It starts when node counting is enabled and resets when the node counters reset. Rotating the Clash download link leaves the existing node identities and their counters in place.
 
 For device names and per-device traffic, give each device its own node credential and map its statistics identity to a display name in `usage-devices.json` under `VPN_DATA_DIR` (`/var/lib/vpn-console` in production). Keep the file readable by the console service. For Xray, create a client entry with its own UUID and distinct `email`, then use the `email` as the key. For Hysteria 2, use the individual client's authentication ID, such as the username with `userpass` authentication. Each device must connect with its assigned credentials.
 
