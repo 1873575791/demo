@@ -397,6 +397,24 @@ class ConsoleTests(unittest.TestCase):
             {"protocol": "hysteria2", "onlineCount": 0, "uploadBytes": None, "downloadBytes": None},
         ])
 
+    def test_unmapped_identities_still_show_aggregate_device_rows(self):
+        self.login()
+        with patch.dict(os.environ, {
+            "VPN_HY2_STATS_URL": "http://127.0.0.1:9999",
+            "VPN_HY2_STATS_ID": "shared-id",
+            "VPN_HY2_STATS_SECRET": "fixture-secret",
+        }), patch.object(server, "hysteria_stats", side_effect=[
+            {"shared-id": 2}, {"shared-id": {"tx": 1024, "rx": 2048}},
+        ]):
+            body = json.loads(self.call("/api/usage")["body"])
+        self.assertEqual(len(body["devices"]), 1)
+        body["devices"][0].pop("deviceId")
+        self.assertEqual(body["devices"], [
+            {"protocol": "hysteria2", "name": None, "ips": [], "online": True,
+             "uploadBytes": 1024, "downloadBytes": 2048},
+        ])
+        self.assertTrue(body["detailsIncomplete"])
+
     def test_usage_device_traffic_is_attributed_only_to_mapped_identities(self):
         self.login()
         mapping = self.root / "runtime" / "usage-devices.json"

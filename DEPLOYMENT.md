@@ -114,7 +114,7 @@ For device names and per-device traffic, give each device its own node credentia
 }
 ```
 
-The configured identities are included in the totals alongside any existing shared subscription identity. The device table updates with each WebSocket snapshot and shows connection status, cumulative upload, cumulative download, and their sum. Mapped devices stay in the table when offline. A node counter may reset when the node restarts or clears its statistics. Xray needs an installed version that supports `xray api statsonlineiplist` to show current source IPs. Shared Xray credentials can show source IPs, with unknown device names and per-device traffic. Hysteria 2 reports online counts and traffic by identity. Its source IPs appear as unknown.
+The configured identities are included in the totals alongside any existing shared subscription identity. The device table updates with each WebSocket snapshot and shows connection status, cumulative upload, cumulative download, and their sum. Mapped devices stay in the table when offline. Identities without a display name still appear as unnamed rows carrying their aggregate counters, so the details table has data before `usage-devices.json` exists; a shared Hysteria 2 identity shows one such row instead of per-device splits. A node counter may reset when the node restarts or clears its statistics. Xray needs an installed version that supports `xray api statsonlineiplist` to show current source IPs. Shared Xray credentials can show source IPs, with unknown device names and per-device traffic. Hysteria 2 reports online counts and traffic by identity. Its source IPs appear as unknown.
 
 ## Avatar storage on Alibaba Cloud OSS
 

@@ -632,8 +632,11 @@ def subscription_usage():
                 # Multiple clients on one identity have a shared counter.
                 device_traffic = (None, None) if count is not None and count > 1 else (upload, download)
                 devices.append(usage_device("hysteria2", identity, name, count, [], *device_traffic))
+            else:
+                # An unmapped identity still shows its aggregate counter in the details table.
+                devices.append(usage_device("hysteria2", identity, None, count, [], upload, download))
             # The Hysteria statistics API does not report client source IPs.
-            details_incomplete |= count != 0 or (bool(name) and None in (upload, download))
+            details_incomplete |= count != 0 or None in (upload, download)
         sources.append({
             "protocol": "hysteria2",
             "onlineCount": usage_total(counts),
@@ -671,8 +674,11 @@ def subscription_usage():
             if name:
                 details_incomplete |= None in (upload, download)
                 devices.append(usage_device("xray", email, name, online_count, ips, upload, download))
-            else:
+            elif ips:
                 devices.extend(usage_device("xray", email, None, 1, [ip]) for ip in ips)
+            else:
+                # Without a source IP list, keep one aggregate row per identity.
+                devices.append(usage_device("xray", email, None, online_count, [], upload, download))
         sources.append({
             "protocol": "xray",
             "onlineCount": len(all_ips) if identities and complete_ips else counts[0] if len(counts) == 1 else None,
