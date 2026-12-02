@@ -495,6 +495,28 @@ test("updates usage and the open device table from WebSocket snapshots", async (
   expect(within(laptopRow).getByText("8 KiB")).toBeInTheDocument();
   expect(within(laptopRow).getByText("10 KiB")).toBeInTheDocument();
 
+  // Hovering the curve reads the hovered sample back out via the crosshair tip.
+  const area = panel.querySelector(".usage-chart-area");
+  const rect = jest.spyOn(area, "getBoundingClientRect").mockReturnValue({
+    left: 0,
+    width: 640,
+    top: 0,
+    height: 220,
+    right: 640,
+    bottom: 220,
+    x: 0,
+    y: 0,
+    toJSON: () => {},
+  });
+  fireEvent.mouseMove(area, { clientX: 0 });
+  const tip = panel.querySelector(".usage-chart-tip");
+  expect(within(tip).getByText("↑ 1 KiB/s")).toBeInTheDocument();
+  expect(within(tip).getByText("↓ 0 B/s")).toBeInTheDocument();
+  expect(panel.querySelector(".usage-chart-cursor")).not.toBeNull();
+  fireEvent.mouseLeave(area);
+  expect(panel.querySelector(".usage-chart-tip")).toBeNull();
+  rect.mockRestore();
+
   jest.useFakeTimers();
   try {
     await act(() => socket.onclose({ code: 1006 }));

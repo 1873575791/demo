@@ -830,7 +830,7 @@ code {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(15rem, 21rem);
   gap: 0.85rem;
-  align-items: stretch;
+  align-items: start;
 }
 
 .usage-chart-card {
@@ -891,14 +891,14 @@ code {
 
 .usage-chart {
   display: flex;
-  flex: 1;
   gap: 0.6rem;
-  min-height: 14rem;
+  height: 18rem;
 }
 
 .usage-chart-y {
   display: flex;
   flex-direction: column;
+  flex: 0 0 5.5rem;
   justify-content: space-between;
   padding-bottom: 1.4rem;
   text-align: right;
@@ -914,11 +914,58 @@ code {
   min-width: 0;
 }
 
-.usage-chart-plot svg {
-  display: block;
+.usage-chart-area {
+  position: relative;
   flex: 1;
-  width: 100%;
   min-height: 0;
+}
+
+.usage-chart-area svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.usage-chart-cursor {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--ui-muted);
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.usage-chart-dot {
+  position: absolute;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.usage-chart-dot-up {
+  background: #2563eb;
+}
+.usage-chart-dot-down {
+  background: #0d9488;
+}
+
+.usage-chart-tip {
+  position: absolute;
+  top: 0.25rem;
+  display: flex;
+  gap: 0.55rem;
+  padding: 0.3rem 0.55rem;
+  border: 1px solid var(--ui-line);
+  border-radius: 8px;
+  background: var(--ui-background);
+  box-shadow: 0 6px 18px #101b3b1f;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
 }
 
 .usage-chart-grid {
@@ -1014,7 +1061,7 @@ code {
     grid-template-columns: 1fr;
   }
   .usage-chart {
-    min-height: 12rem;
+    height: 14rem;
   }
 }
 

@@ -33,6 +33,7 @@ const chartHeight = 220;
 const chartTicks = [1, 2 / 3, 1 / 3, 0];
 
 function SpeedChart({ history }) {
+  const [hover, setHover] = useState(null);
   const peak = history.reduce(
     (max, point) => Math.max(max, point.upload, point.download),
     1024,
@@ -52,6 +53,18 @@ function SpeedChart({ history }) {
   const stamps = [0, 1 / 3, 2 / 3, 1]
     .map((fraction) => history[Math.round(fraction * (history.length - 1))]?.at)
     .filter((at, index, all) => at != null && all.indexOf(at) === index);
+  const point = hover == null ? null : (history[hover] ?? null);
+  const cursorLeft = point ? (x(hover) / chartWidth) * 100 : 0;
+  function track(event) {
+    if (history.length < 2) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (!rect.width) return;
+    const fraction = Math.min(
+      1,
+      Math.max(0, (event.clientX - rect.left) / rect.width),
+    );
+    setHover(Math.round(fraction * (history.length - 1)));
+  }
   return (
     <div className="usage-chart">
       <div className="usage-chart-y" aria-hidden="true">
@@ -60,31 +73,73 @@ function SpeedChart({ history }) {
         ))}
       </div>
       <div className="usage-chart-plot">
-        <svg
-          viewBox={`0 0 ${chartWidth} ${chartHeight}`}
-          preserveAspectRatio="none"
-          role="img"
-          aria-label="节点上传下载速度曲线"
+        <div
+          className="usage-chart-area"
+          onMouseMove={track}
+          onMouseLeave={() => setHover(null)}
         >
-          {chartTicks.map((fraction) => (
-            <line
-              key={fraction}
-              className="usage-chart-grid"
-              x1="0"
-              x2={chartWidth}
-              y1={chartHeight - fraction * chartHeight}
-              y2={chartHeight - fraction * chartHeight}
-            />
-          ))}
-          {history.length > 1 && (
+          <svg
+            viewBox={`0 0 ${chartWidth} ${chartHeight}`}
+            preserveAspectRatio="none"
+            role="img"
+            aria-label="节点上传下载速度曲线"
+          >
+            {chartTicks.map((fraction) => (
+              <line
+                key={fraction}
+                className="usage-chart-grid"
+                x1="0"
+                x2={chartWidth}
+                y1={chartHeight - fraction * chartHeight}
+                y2={chartHeight - fraction * chartHeight}
+              />
+            ))}
+            {history.length > 1 && (
+              <>
+                <path className="usage-area-down" d={area("download")} />
+                <path className="usage-area-up" d={area("upload")} />
+                <path className="usage-line-down" d={line("download")} />
+                <path className="usage-line-up" d={line("upload")} />
+              </>
+            )}
+          </svg>
+          {point && (
             <>
-              <path className="usage-area-down" d={area("download")} />
-              <path className="usage-area-up" d={area("upload")} />
-              <path className="usage-line-down" d={line("download")} />
-              <path className="usage-line-up" d={line("upload")} />
+              <span
+                className="usage-chart-cursor"
+                style={{ left: `${cursorLeft}%` }}
+              />
+              <span
+                className="usage-chart-dot usage-chart-dot-up"
+                style={{
+                  left: `${cursorLeft}%`,
+                  top: `${(y(point.upload) / chartHeight) * 100}%`,
+                }}
+              />
+              <span
+                className="usage-chart-dot usage-chart-dot-down"
+                style={{
+                  left: `${cursorLeft}%`,
+                  top: `${(y(point.download) / chartHeight) * 100}%`,
+                }}
+              />
+              <div
+                className="usage-chart-tip"
+                style={{ left: `${Math.min(88, Math.max(12, cursorLeft))}%` }}
+              >
+                <span>
+                  {new Date(point.at * 1000).toTimeString().slice(0, 8)}
+                </span>
+                <span className="usage-rate-up">
+                  ↑ {formatBytes(point.upload)}/s
+                </span>
+                <span className="usage-rate-down">
+                  ↓ {formatBytes(point.download)}/s
+                </span>
+              </div>
             </>
           )}
-        </svg>
+        </div>
         <div className="usage-chart-x" aria-hidden="true">
           {stamps.map((at) => (
             <span key={at}>
@@ -251,7 +306,6 @@ function UsageDetails({ dialog, usage, connection }) {
 
 export default function SubscriptionUsage() {
   const [usage, setUsage] = useState(null);
-  const [rates, setRates] = useState(null);
   const [history, setHistory] = useState([]);
   const [connection, setConnection] = useState("connecting");
   const dialog = useRef(null);
@@ -298,7 +352,6 @@ export default function SubscriptionUsage() {
       const rate = known
         ? { upload: upload / elapsed, download: download / elapsed }
         : null;
-      setRates(rate);
       if (rate && Number.isFinite(data.observedAt)) {
         // Rolling window behind the speed curve.
         setHistory((points) => [
@@ -397,6 +450,16 @@ export default function SubscriptionUsage() {
   );
   const connections = counted.length
     ? counted.reduce((sum, source) => sum + source.onlineCount, 0)
+    : null;
+  // Displayed speed is a 5s moving average so short bursts stay readable.
+  const recent = history.slice(-5);
+  const rates = recent.length
+    ? {
+        upload:
+          recent.reduce((sum, point) => sum + point.upload, 0) / recent.length,
+        download:
+          recent.reduce((sum, point) => sum + point.download, 0) / recent.length,
+      }
     : null;
 
   return (
@@ -505,7 +568,7 @@ export default function SubscriptionUsage() {
           </div>
           <p className="usage-note usage-board-note">
             {traffic.length < sources.length ? "部分节点暂无数据。" : ""}
-            节点计数器清零后重新累计。
+            节点计数器清零后重新累计。速度为近 5 秒平均。
           </p>
         </>
       ) : (
