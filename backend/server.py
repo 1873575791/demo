@@ -20,10 +20,12 @@ import subprocess
 import time
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from datetime import date, datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
+from threading import Lock
 from urllib.parse import parse_qs, quote, urlsplit
 from xml.etree import ElementTree
 
@@ -38,6 +40,7 @@ STUDENT_IMPORT_ROWS = 1000
 # The production gateway caps request bodies at 4 KB, so roster files travel as
 # base64 chunks whose whole JSON envelope stays under that cap.
 IMPORT_CHUNK_BYTES = 2880
+IMPORT_BINARY_CHUNK_BYTES = 4096
 IMPORT_UPLOAD_TTL = 600
 XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 SHARED_API_PATHS = frozenset({
@@ -62,6 +65,9 @@ CHAT_IMAGE_CHUNK_BYTES = 4096
 CHAT_IMAGE_UPLOAD_TTL = 15 * 60
 CHAT_IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp")
 _oss_role_credentials = None
+_usage_stats_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="usage-stats")
+_accounts_lock = Lock()
+_extra_accounts_cache = (None, {}, {})
 
 
 def digest(value):
@@ -78,16 +84,34 @@ def password_hash():
     return os.environ.get("VPN_ADMIN_PASSWORD_HASH", "")
 
 
-def admin_accounts():
-    accounts = {ADMIN_USERNAME: password_hash()} if password_hash() else {}
+def extra_admin_accounts():
+    global _extra_accounts_cache
     try:
-        extra = json.loads((settings()[0] / "admin-accounts.json").read_text())
-        if isinstance(extra, dict):
-            accounts.update({name: value for name, value in extra.items()
-                             if isinstance(name, str) and name.isascii() and name.isdecimal()
-                             and len(name) == 11 and name != ADMIN_USERNAME and isinstance(value, str) and value})
-    except (OSError, ValueError):
-        pass
+        with (settings()[0] / "admin-accounts.json").open(encoding="utf-8") as source:
+            stat = os.fstat(source.fileno())
+            identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            with _accounts_lock:
+                cached_identity, accounts, fingerprints = _extra_accounts_cache
+                if cached_identity == identity:
+                    return accounts, fingerprints
+                try:
+                    extra = json.load(source)
+                except ValueError:
+                    extra = {}
+                accounts = {name: value for name, value in extra.items()
+                            if name.isascii() and name.isdecimal() and len(name) == 11 and name != ADMIN_USERNAME
+                            and isinstance(value, str) and value} if isinstance(extra, dict) else {}
+                fingerprints = {credential_fingerprint(name, value): name for name, value in accounts.items()}
+                _extra_accounts_cache = identity, accounts, fingerprints
+                return accounts, fingerprints
+    except OSError:
+        return {}, {}
+
+
+def admin_accounts():
+    primary = password_hash()
+    accounts = {ADMIN_USERNAME: primary} if primary else {}
+    accounts.update(extra_admin_accounts()[0])
     return accounts
 
 
@@ -264,6 +288,8 @@ def initialize():
     directory, _ = settings()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     with connect() as db:
+        (directory / "state.sqlite").chmod(0o600)
+        db.execute("PRAGMA journal_mode=WAL").fetchone()
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS state (
             id INTEGER PRIMARY KEY CHECK(id=1), admin_hash TEXT NOT NULL,
@@ -275,6 +301,8 @@ def initialize():
         # Upgrade the original database without changing its subscription or counters.
         if "auth_hash" not in {row[1] for row in db.execute("PRAGMA table_info(sessions)")}:
             db.execute("ALTER TABLE sessions ADD COLUMN auth_hash TEXT")
+        db.execute("CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires)")
+        db.execute("DELETE FROM sessions WHERE auth_hash IS NULL")
         db.execute("CREATE TABLE IF NOT EXISTS login_attempts (ip_hash TEXT NOT NULL, requested INTEGER NOT NULL)")
         db.execute("CREATE INDEX IF NOT EXISTS login_attempts_time ON login_attempts(requested)")
         db.execute("""CREATE TABLE IF NOT EXISTS user_roles (
@@ -283,6 +311,8 @@ def initialize():
             id INTEGER PRIMARY KEY, name TEXT NOT NULL, class_name TEXT NOT NULL, deleted_at INTEGER)""")
         if "deleted_at" not in {row[1] for row in db.execute("PRAGMA table_info(students)")}:
             db.execute("ALTER TABLE students ADD COLUMN deleted_at INTEGER")
+        db.execute("CREATE INDEX IF NOT EXISTS students_active ON students(id) WHERE deleted_at IS NULL")
+        db.execute("CREATE INDEX IF NOT EXISTS students_active_class ON students(class_name) WHERE deleted_at IS NULL")
         db.execute("CREATE TABLE IF NOT EXISTS student_classes (name TEXT PRIMARY KEY NOT NULL)")
         db.execute("""INSERT OR IGNORE INTO student_classes(name)
                       SELECT DISTINCT class_name FROM students WHERE class_name <> '' AND deleted_at IS NULL""")
@@ -291,7 +321,11 @@ def initialize():
             PRIMARY KEY (class_name, digest))""")
         db.execute("""CREATE TABLE IF NOT EXISTS student_import_uploads (
             upload_id TEXT PRIMARY KEY, class_name TEXT NOT NULL, size INTEGER NOT NULL,
-            chunks INTEGER NOT NULL, kind TEXT NOT NULL, created INTEGER NOT NULL)""")
+            chunks INTEGER NOT NULL, kind TEXT NOT NULL, created INTEGER NOT NULL,
+            chunk_bytes INTEGER NOT NULL DEFAULT 2880)""")
+        if "chunk_bytes" not in {row[1] for row in db.execute("PRAGMA table_info(student_import_uploads)")}:
+            db.execute("ALTER TABLE student_import_uploads ADD COLUMN chunk_bytes INTEGER NOT NULL DEFAULT 2880")
+        db.execute("CREATE INDEX IF NOT EXISTS student_import_uploads_created ON student_import_uploads(created)")
         db.execute("""CREATE TABLE IF NOT EXISTS student_import_chunks (
             upload_id TEXT NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL,
             PRIMARY KEY (upload_id, idx))""")
@@ -316,27 +350,31 @@ def initialize():
             message_id INTEGER NOT NULL REFERENCES admin_chat_messages(id),
             ordinal INTEGER NOT NULL DEFAULT 0,
             content_type TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
-            image BLOB NOT NULL, text_position INTEGER, PRIMARY KEY(message_id, ordinal))""")
+            image BLOB NOT NULL, text_position INTEGER, etag TEXT, PRIMARY KEY(message_id, ordinal))""")
         if chat_image_columns and "ordinal" not in chat_image_columns:
             position = "text_position" if "text_position" in chat_image_columns else "NULL"
-            db.execute(f"""INSERT INTO admin_chat_images
+            db.execute(f"""INSERT INTO admin_chat_images(message_id, ordinal, content_type, width, height, image, text_position)
                 SELECT message_id, 0, content_type, width, height, image, {position}
                 FROM admin_chat_images_legacy""")
             db.execute("DROP TABLE admin_chat_images_legacy")
+        elif chat_image_columns and "etag" not in chat_image_columns:
+            db.execute("ALTER TABLE admin_chat_images ADD COLUMN etag TEXT")
+        db.execute("""CREATE INDEX IF NOT EXISTS chat_image_metadata
+                      ON admin_chat_images(message_id, ordinal, width, height, text_position, etag)""")
         db.execute("""CREATE TABLE IF NOT EXISTS admin_chat_image_uploads (
             upload_id TEXT PRIMARY KEY, session_hash TEXT NOT NULL,
             size INTEGER NOT NULL, content_type TEXT NOT NULL, expires INTEGER NOT NULL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS admin_chat_image_uploads_expiry ON admin_chat_image_uploads(expires)")
         db.execute("""CREATE TABLE IF NOT EXISTS admin_chat_image_chunks (
             upload_id TEXT NOT NULL REFERENCES admin_chat_image_uploads(upload_id),
             idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(upload_id, idx))""")
         db.execute("INSERT OR IGNORE INTO state(id,admin_hash,token,version,updated) VALUES(1,?,?,1,?)",
                    (digest(secrets.token_urlsafe(32)), secrets.token_urlsafe(32), int(time.time())))
-    (directory / "state.sqlite").chmod(0o600)
 
 
-def response(start, status, body, content_type="application/json; charset=utf-8", headers=None):
+def response(start, status, body, content_type="application/json; charset=utf-8", headers=None, cache_control="no-store"):
     if not isinstance(body, bytes):
-        body = json.dumps(body, ensure_ascii=False).encode()
+        body = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
     storage = avatar_storage() if content_type.startswith("text/html") else None
     connect_origin = f" {storage.origin}" if storage else ""
     style_nonce = ""
@@ -345,14 +383,30 @@ def response(start, status, body, content_type="application/json; charset=utf-8"
         body = body.replace(b"__ZML_STYLE_NONCE__", nonce.encode("ascii"))
         style_nonce = f" 'nonce-{nonce}'"
     security = [
-        ("Content-Type", content_type), ("Content-Length", str(len(body))),
-        ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
+        ("Cache-Control", cache_control), ("X-Content-Type-Options", "nosniff"),
         ("Referrer-Policy", "no-referrer"), ("X-Frame-Options", "DENY"),
         ("Content-Security-Policy", f"default-src 'self'; script-src 'self'; style-src 'self'{style_nonce}; img-src 'self' data:; "
          f"connect-src 'self'{connect_origin}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
     ]
+    if status != "304 Not Modified":
+        security.extend((("Content-Type", content_type), ("Content-Length", str(len(body)))))
     start(status, security + (headers or []))
     return [body]
+
+
+def image_headers(etag):
+    return [("ETag", etag), ("Vary", "Cookie")]
+
+
+def image_not_modified(environ, start, etag):
+    validators = (value.strip().removeprefix("W/") for value in environ.get("HTTP_IF_NONE_MATCH", "").split(","))
+    if any(value in ("*", etag) for value in validators):
+        return response(start, "304 Not Modified", b"", headers=image_headers(etag), cache_control="private, no-cache")
+    return None
+
+
+def image_response(start, image, content_type, etag):
+    return response(start, "200 OK", image, content_type, image_headers(etag), cache_control="private, no-cache")
 
 
 def body_json(environ):
@@ -377,12 +431,16 @@ def session(environ, db):
         token = cookies[COOKIE].value
     except (KeyError, ValueError, CookieError):
         return None
-    row = db.execute("SELECT * FROM sessions WHERE hash=? AND expires>?",
+    row = db.execute("SELECT hash,csrf,auth_hash FROM sessions WHERE hash=? AND expires>?",
                      (digest(token), int(time.time()))).fetchone()
-    if row:
-        for username, encoded in admin_accounts().items():
-            if hmac.compare_digest(row["auth_hash"] or "", credential_fingerprint(username, encoded)):
-                return {**dict(row), "username": username, "role": user_role(db, username)}
+    if row and row["auth_hash"]:
+        primary = password_hash()
+        if primary and hmac.compare_digest(row["auth_hash"], credential_fingerprint(ADMIN_USERNAME, primary)):
+            username = ADMIN_USERNAME
+        else:
+            username = extra_admin_accounts()[1].get(row["auth_hash"])
+        if username is not None:
+            return {"hash": row["hash"], "csrf": row["csrf"], "username": username, "role": user_role(db, username)}
     return None
 
 
@@ -410,14 +468,22 @@ def update_user_role(db, start, auth, payload):
 
 
 def students(db, day=None):
-    rows = db.execute("""SELECT students.id, name, class_name AS className, attendance.status, students.deleted_at
-                         FROM students LEFT JOIN attendance ON student_id=students.id AND day=?
-                         WHERE students.deleted_at IS NULL OR attendance.status IS NOT NULL
-                         ORDER BY students.id""", (day,))
+    if day is None:
+        rows = db.execute("""SELECT id, name, class_name AS className, NULL AS status
+                             FROM students WHERE deleted_at IS NULL ORDER BY id""")
+        return {"students": [dict(row) for row in rows]}
+    rows = db.execute("""SELECT s.id, s.name, s.class_name AS className, a.status, NULL AS deleted_at
+                         FROM students AS s LEFT JOIN attendance AS a ON a.student_id=s.id AND a.day=?
+                         WHERE s.deleted_at IS NULL
+                         UNION ALL
+                         SELECT s.id, s.name, s.class_name, a.status, s.deleted_at
+                         FROM attendance AS a JOIN students AS s ON s.id=a.student_id
+                         WHERE a.day=? AND s.deleted_at IS NOT NULL
+                         ORDER BY id""", (day, day))
     roster = []
-    for row in rows:
-        student = dict(row)
-        if student.pop("deleted_at") is not None:
+    for student_id, name, class_name, status, deleted_at in rows:
+        student = {"id": student_id, "name": name, "className": class_name, "status": status}
+        if deleted_at is not None:
             student["deleted"] = True
         roster.append(student)
     return {"students": roster}
@@ -462,10 +528,12 @@ def save_student(db, start, payload):
     name, class_name = payload.get("name"), payload.get("className")
     if not roster_name(name) or (student_id is not None and not valid_student_id(student_id)):
         return response(start, "400 Bad Request", {"error": "请输入有效的学生姓名，长度最多 60 个字符"})
-    db.execute("BEGIN IMMEDIATE")
-    if not roster_name(class_name) or not student_class_exists(db, class_name.strip()):
+    if not roster_name(class_name):
         return response(start, "400 Bad Request", {"error": "请先创建并选择班级"})
     name, class_name = name.strip(), class_name.strip()
+    db.execute("BEGIN IMMEDIATE")
+    if not student_class_exists(db, class_name):
+        return response(start, "400 Bad Request", {"error": "请先创建并选择班级"})
     if student_id is None:
         student_id = db.execute("INSERT INTO students(name,class_name) VALUES(?,?)", (name, class_name)).lastrowid
     elif not db.execute("UPDATE students SET name=?,class_name=? WHERE id=? AND deleted_at IS NULL", (name, class_name, student_id)).rowcount:
@@ -639,38 +707,63 @@ def import_start(db, start, payload):
         return response(start, "400 Bad Request", {"error": "请选择非空且不超过 1 MB 的表格文件"})
     if kind not in ("csv", "xlsx"):
         return response(start, "400 Bad Request", {"error": "请选择 Excel（.xlsx）或 CSV 文件"})
+    binary = payload.get("binary") is True
+    chunk_bytes = IMPORT_BINARY_CHUNK_BYTES if binary else IMPORT_CHUNK_BYTES
     now = int(time.time())
     upload_id = secrets.token_urlsafe(16)
-    chunks = (size + IMPORT_CHUNK_BYTES - 1) // IMPORT_CHUNK_BYTES
+    chunks = (size + chunk_bytes - 1) // chunk_bytes
     db.execute("BEGIN IMMEDIATE")
     db.execute("""DELETE FROM student_import_chunks WHERE upload_id IN
                   (SELECT upload_id FROM student_import_uploads WHERE created<=?)""", (now - IMPORT_UPLOAD_TTL,))
     db.execute("DELETE FROM student_import_uploads WHERE created<=?", (now - IMPORT_UPLOAD_TTL,))
-    db.execute("""INSERT INTO student_import_uploads(upload_id,class_name,size,chunks,kind,created)
-                  VALUES(?,?,?,?,?,?)""", (upload_id, class_name, size, chunks, kind, now))
-    return response(start, "200 OK", {"uploadId": upload_id, "chunks": chunks, "chunkBytes": IMPORT_CHUNK_BYTES})
+    db.execute("""INSERT INTO student_import_uploads(upload_id,class_name,size,chunks,kind,created,chunk_bytes)
+                  VALUES(?,?,?,?,?,?,?)""", (upload_id, class_name, size, chunks, kind, now, chunk_bytes))
+    result = {"uploadId": upload_id, "chunks": chunks, "chunkBytes": chunk_bytes}
+    if binary:
+        result["binary"] = True
+    return response(start, "200 OK", result)
 
 
-def import_chunk(db, start, payload):
-    row = import_upload_row(db, payload.get("uploadId"))
+def save_import_chunk(db, start, upload_id, index, raw, chunk_bytes):
+    db.execute("BEGIN IMMEDIATE")
+    row = import_upload_row(db, upload_id)
     if row is None:
         return response(start, "400 Bad Request", {"error": "导入会话已过期，请重新导入"})
-    index, data = payload.get("index"), payload.get("data")
-    if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < row["chunks"]:
+    if type(index) is not int or not 0 <= index < row["chunks"]:
         return response(start, "400 Bad Request", {"error": "分片序号无效"})
+    if row["chunk_bytes"] != chunk_bytes or len(raw) != min(chunk_bytes, row["size"] - index * chunk_bytes):
+        return response(start, "400 Bad Request", {"error": "分片大小不匹配"})
+    db.execute("""INSERT INTO student_import_chunks(upload_id,idx,data) VALUES(?,?,?)
+                  ON CONFLICT(upload_id,idx) DO UPDATE SET data=excluded.data WHERE data IS NOT excluded.data""",
+               (upload_id, index, raw))
+    if chunk_bytes == IMPORT_BINARY_CHUNK_BYTES:
+        return response(start, "200 OK", {"ok": True})
+    received = db.execute("SELECT COUNT(*) FROM student_import_chunks WHERE upload_id=?", (upload_id,)).fetchone()[0]
+    return response(start, "200 OK", {"received": received, "total": row["chunks"]})
+
+
+def import_chunk(environ, db, start):
+    if environ.get("CONTENT_TYPE") == "application/octet-stream":
+        params = parse_qs(environ.get("QUERY_STRING", ""), max_num_fields=2)
+        upload_id = params.get("uploadId", [""])[0]
+        index = params.get("index", [""])[0]
+        length = int(environ.get("CONTENT_LENGTH") or "0")
+        if not re.fullmatch(r"[0-9]{1,4}", index) or not 0 < length <= IMPORT_BINARY_CHUNK_BYTES:
+            raise ValueError("invalid import chunk")
+        raw = environ["wsgi.input"].read(length)
+        if len(raw) != length:
+            raise ValueError("invalid import chunk length")
+        return save_import_chunk(db, start, upload_id, int(index), raw, IMPORT_BINARY_CHUNK_BYTES)
+
+    payload = body_json(environ)
+    data = payload.get("data")
     if not isinstance(data, str):
         return response(start, "400 Bad Request", {"error": "分片内容无效"})
     try:
         raw = base64.b64decode(data, validate=True)
     except ValueError:
         return response(start, "400 Bad Request", {"error": "分片内容无效"})
-    if len(raw) != min(IMPORT_CHUNK_BYTES, row["size"] - index * IMPORT_CHUNK_BYTES):
-        return response(start, "400 Bad Request", {"error": "分片大小不匹配"})
-    db.execute("INSERT OR REPLACE INTO student_import_chunks(upload_id,idx,data) VALUES(?,?,?)",
-               (row["upload_id"], index, raw))
-    received = db.execute("SELECT COUNT(*) FROM student_import_chunks WHERE upload_id=?",
-                          (row["upload_id"],)).fetchone()[0]
-    return response(start, "200 OK", {"received": received, "total": row["chunks"]})
+    return save_import_chunk(db, start, payload.get("uploadId"), payload.get("index"), raw, IMPORT_CHUNK_BYTES)
 
 
 def import_finish(db, start, payload):
@@ -700,14 +793,18 @@ def mark_attendance(db, start, payload):
     student_id, status = payload.get("studentId"), payload.get("status")
     if not valid_student_id(student_id) or "status" not in payload or status not in (*ATTENDANCE_STATUSES, None):
         return response(start, "400 Bad Request", {"error": "请选择有效的学生和出勤状态"})
-    db.execute("BEGIN IMMEDIATE")
-    if not db.execute("SELECT 1 FROM students WHERE id=? AND deleted_at IS NULL", (student_id,)).fetchone():
-        return response(start, "404 Not Found", {"error": "学生不存在"})
     if status is None:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM students WHERE id=? AND deleted_at IS NULL", (student_id,)).fetchone():
+            return response(start, "404 Not Found", {"error": "学生不存在"})
         db.execute("DELETE FROM attendance WHERE day=? AND student_id=?", (day, student_id))
     else:
-        db.execute("""INSERT INTO attendance(day,student_id,status) VALUES(?,?,?)
-                      ON CONFLICT(day,student_id) DO UPDATE SET status=excluded.status""", (day, student_id, status))
+        saved = db.execute("""INSERT INTO attendance(day,student_id,status)
+                             SELECT ?, id, ? FROM students WHERE id=? AND deleted_at IS NULL
+                             ON CONFLICT(day,student_id) DO UPDATE SET status=excluded.status""",
+                           (day, status, student_id)).rowcount
+        if not saved:
+            return response(start, "404 Not Found", {"error": "学生不存在"})
     return response(start, "200 OK", {"studentId": student_id, "status": status})
 
 
@@ -737,7 +834,8 @@ def chat_images(db, message_ids):
     if not message_ids:
         return {}
     placeholders = ", ".join("?" for _ in message_ids)
-    rows = db.execute(f"""SELECT message_id, ordinal, width, height, text_position FROM admin_chat_images
+    rows = db.execute(f"""SELECT message_id, ordinal, width, height, text_position
+                          FROM admin_chat_images INDEXED BY chat_image_metadata
                           WHERE message_id IN ({placeholders}) ORDER BY message_id, ordinal""", message_ids)
     images = {}
     for row in rows:
@@ -822,7 +920,9 @@ def upload_chat_image_chunk(environ, db, start, auth):
     index = int(index)
     if len(data) != length or length != min(CHAT_IMAGE_CHUNK_BYTES, upload["size"] - index * CHAT_IMAGE_CHUNK_BYTES):
         raise ValueError("invalid chat image chunk length")
-    db.execute("INSERT OR REPLACE INTO admin_chat_image_chunks VALUES(?,?,?)", (upload_id, index, data))
+    db.execute("""INSERT INTO admin_chat_image_chunks VALUES(?,?,?)
+                  ON CONFLICT(upload_id,idx) DO UPDATE SET data=excluded.data WHERE data IS NOT excluded.data""",
+               (upload_id, index, data))
     return response(start, "200 OK", {"ok": True})
 
 
@@ -907,13 +1007,14 @@ def send_chat_message(db, start, auth, payload):
         dimensions = chat_image_dimensions(image, upload["content_type"])
         if not dimensions or not all(0 < side <= 8192 for side in dimensions) or dimensions[0] * dimensions[1] > 32_000_000:
             return response(start, "400 Bad Request", {"error": "图片格式无效或分辨率过高，请重新选择"})
-        images_to_save.append((upload_id, upload["content_type"], *dimensions, image, position))
+        etag = hashlib.sha256(image).hexdigest()
+        images_to_save.append((upload_id, upload["content_type"], *dimensions, image, position, etag))
 
     message_id = db.execute("INSERT INTO admin_chat_messages(username, client_id, text, sent_at) VALUES(?,?,?,?)",
                             (username, client_id, text, int(time.time()))).lastrowid
     for ordinal, (upload_id, *image_data) in enumerate(images_to_save):
-        db.execute("""INSERT INTO admin_chat_images(message_id, ordinal, content_type, width, height, image, text_position)
-                      VALUES(?,?,?,?,?,?,?)""", (message_id, ordinal, *image_data))
+        db.execute("""INSERT INTO admin_chat_images(message_id, ordinal, content_type, width, height, image, text_position, etag)
+                      VALUES(?,?,?,?,?,?,?,?)""", (message_id, ordinal, *image_data))
         db.execute("DELETE FROM admin_chat_image_chunks WHERE upload_id=?", (upload_id,))
         db.execute("DELETE FROM admin_chat_image_uploads WHERE upload_id=?", (upload_id,))
     row = db.execute(query, (username, client_id)).fetchone()
@@ -922,12 +1023,23 @@ def send_chat_message(db, start, auth, payload):
     return response(start, "200 OK", chat_message(row, username, images.get(message_id, ())))
 
 
-def serve_chat_image(db, start, message_id, ordinal):
+def serve_chat_image(environ, db, start, message_id, ordinal):
     if message_id < 2**63:
-        row = db.execute("SELECT content_type, image FROM admin_chat_images WHERE message_id=? AND ordinal=?",
-                         (message_id, ordinal)).fetchone()
+        key = (message_id, ordinal)
+        if environ.get("HTTP_IF_NONE_MATCH"):
+            metadata = db.execute("""SELECT etag FROM admin_chat_images INDEXED BY chat_image_metadata
+                                     WHERE message_id=? AND ordinal=?""", key).fetchone()
+            if metadata is None:
+                return response(start, "404 Not Found", {"error": "图片不存在"})
+            if metadata["etag"]:
+                unchanged = image_not_modified(environ, start, f'"{metadata["etag"]}"')
+                if unchanged is not None:
+                    return unchanged
+        row = db.execute("SELECT content_type, image, etag FROM admin_chat_images WHERE message_id=? AND ordinal=?", key).fetchone()
         if row is not None:
-            return response(start, "200 OK", row["image"], row["content_type"])
+            etag = row["etag"] or hashlib.sha256(row["image"]).hexdigest()
+            etag = f'"{etag}"'
+            return image_not_modified(environ, start, etag) or image_response(start, row["image"], row["content_type"], etag)
     return response(start, "404 Not Found", {"error": "图片不存在"})
 
 
@@ -938,13 +1050,13 @@ def oss_avatar(db, username, storage):
     return None
 
 
-def user_profile(db, csrf, username):
+def user_profile(db, csrf, username, role=None):
     storage = avatar_storage()
     avatar = oss_avatar(db, username, storage)
     if avatar is None:
         avatar = db.execute("SELECT version FROM admin_avatars WHERE username=?", (username,)).fetchone()
     profile = {
-        "username": username, "csrf": csrf, "role": user_role(db, username),
+        "username": username, "csrf": csrf, "role": role if role is not None else user_role(db, username),
         "avatarUrl": f"/api/user/avatar?v={avatar['version']}" if avatar else None,
     }
     if storage:
@@ -985,6 +1097,10 @@ def avatar_response(environ, start, db, auth):
     if environ["REQUEST_METHOD"] == "GET":
         remote = oss_avatar(db, username, storage)
         if remote:
+            etag = '"' + digest(f"{username}\0{storage.bucket}\0{remote['object_key']}") + '"'
+            unchanged = image_not_modified(environ, start, etag)
+            if unchanged is not None:
+                return unchanged
             try:
                 image = storage.object_request("GET", remote["object_key"])
             except OSError:
@@ -993,12 +1109,22 @@ def avatar_response(environ, start, db, auth):
                 return response(start, "404 Not Found", {"error": "头像不存在"})
             if len(image) > MAX_AVATAR_BYTES or not avatar_dimensions(image, "image/png"):
                 return response(start, "502 Bad Gateway", {"error": "OSS 头像内容无效"})
-            return response(start, "200 OK", image, "image/png")
-        avatar = db.execute("SELECT image FROM admin_avatars WHERE username=?", (username,)).fetchone()
+            return image_response(start, image, "image/png", etag)
+        if environ.get("HTTP_IF_NONE_MATCH"):
+            version = db.execute("SELECT version FROM admin_avatars WHERE username=?", (username,)).fetchone()
+            if version is None:
+                return response(start, "404 Not Found", {"error": "尚未设置头像"})
+            etag = '"' + digest(f"{username}\0{version['version']}") + '"'
+            unchanged = image_not_modified(environ, start, etag)
+            if unchanged is not None:
+                return unchanged
+        avatar = db.execute("SELECT image,version FROM admin_avatars WHERE username=?", (username,)).fetchone()
         if avatar is None:
             return response(start, "404 Not Found", {"error": "尚未设置头像"})
         image = avatar["image"]
-        return response(start, "200 OK", image, "image/jpeg" if image.startswith(b"\xff\xd8") else "image/png")
+        etag = '"' + digest(f"{username}\0{avatar['version']}") + '"'
+        content_type = "image/jpeg" if image.startswith(b"\xff\xd8") else "image/png"
+        return image_response(start, image, content_type, etag)
 
     if storage:
         return response(start, "409 Conflict", {"error": "请刷新页面后重新上传头像"})
@@ -1015,7 +1141,7 @@ def avatar_response(environ, start, db, auth):
     db.execute("""INSERT INTO admin_avatars(username, image, version) VALUES(?,?,?)
         ON CONFLICT(username) DO UPDATE SET image=excluded.image, version=excluded.version""",
                (username, image, secrets.token_urlsafe(12)))
-    return response(start, "200 OK", user_profile(db, auth["csrf"], username))
+    return response(start, "200 OK", user_profile(db, auth["csrf"], username, auth["role"]))
 
 
 def start_oss_avatar_upload(start, db, auth, storage):
@@ -1160,6 +1286,14 @@ def xray_online_ips(address, email):
     return sorted(ips)
 
 
+def xray_online(address, email):
+    online = xray_stats(address, "statsonline", f"-email={email}").get("stat")
+    count = metric_count(online.get("value", 0)) if (
+        isinstance(online, dict) and online.get("name") == f"user>>>{email}>>>online"
+    ) else None
+    return count, xray_online_ips(address, email) if count else []
+
+
 def subscription_usage():
     directory, _ = settings()
     try:
@@ -1169,20 +1303,32 @@ def subscription_usage():
     if not isinstance(configured, dict):
         configured = {}
 
+    hysteria_url = os.environ.get("VPN_HY2_STATS_URL")
+    xray_address = os.environ.get("VPN_XRAY_STATS_SERVER")
+    hy2_identities = usage_identities(configured, "hysteria2", os.environ.get("VPN_HY2_STATS_ID")) if hysteria_url else {}
+    xray_identities = usage_identities(configured, "xray", os.environ.get("VPN_XRAY_STATS_EMAIL")) if xray_address else {}
+    secret = os.environ.get("VPN_HY2_STATS_SECRET")
+    hy2_online = hy2_traffic = None
+    if hy2_identities and secret:
+        hy2_online = _usage_stats_pool.submit(hysteria_stats, hysteria_url, "/online", secret)
+        hy2_traffic = _usage_stats_pool.submit(hysteria_stats, hysteria_url, "/traffic", secret)
+    xray_requests = {
+        email: (
+            _usage_stats_pool.submit(xray_online, xray_address, email),
+            _usage_stats_pool.submit(xray_stats, xray_address, "statsquery", f"-pattern=user>>>{email}>>>traffic>>>"),
+        )
+        for email in xray_identities
+    }
+
     sources = []
     devices = []
     details_incomplete = False
-    hysteria_url = os.environ.get("VPN_HY2_STATS_URL")
     if hysteria_url:
-        identities = usage_identities(configured, "hysteria2", os.environ.get("VPN_HY2_STATS_ID"))
-        details_incomplete |= not identities
-        secret = os.environ.get("VPN_HY2_STATS_SECRET")
-        online = traffic = None
-        if identities and secret:
-            online = hysteria_stats(hysteria_url, "/online", secret)
-            traffic = hysteria_stats(hysteria_url, "/traffic", secret)
+        details_incomplete |= not hy2_identities
+        online = hy2_online.result() if hy2_online is not None else None
+        traffic = hy2_traffic.result() if hy2_traffic is not None else None
         counts, uploads, downloads = [], [], []
-        for identity, name in identities.items():
+        for identity, name in hy2_identities.items():
             count = metric_count(online.get(identity, 0)) if online is not None else None
             counters = traffic.get(identity, {"tx": 0, "rx": 0}) if traffic is not None else None
             counters = counters if isinstance(counters, dict) else {}
@@ -1206,20 +1352,16 @@ def subscription_usage():
             "downloadBytes": usage_total(downloads),
         })
 
-    xray_address = os.environ.get("VPN_XRAY_STATS_SERVER")
     if xray_address:
-        identities = usage_identities(configured, "xray", os.environ.get("VPN_XRAY_STATS_EMAIL"))
-        details_incomplete |= not identities
+        details_incomplete |= not xray_identities
         counts, uploads, downloads = [], [], []
         all_ips = set()
         complete_ips = True
-        for email, name in identities.items():
+        for email, name in xray_identities.items():
             prefix = f"user>>>{email}>>>"
-            online = xray_stats(xray_address, "statsonline", f"-email={email}").get("stat")
-            online_count = metric_count(online.get("value", 0)) if (
-                isinstance(online, dict) and online.get("name") == prefix + "online"
-            ) else None
-            traffic = xray_stats(xray_address, "statsquery", "-pattern=" + prefix + "traffic>>>").get("stat")
+            online, traffic_stats = xray_requests[email]
+            online_count, ips = online.result()
+            traffic = traffic_stats.result().get("stat")
             counters = {
                 row["name"]: metric_count(row.get("value", 0))
                 for row in traffic if isinstance(row, dict) and isinstance(row.get("name"), str)
@@ -1229,7 +1371,6 @@ def subscription_usage():
             counts.append(online_count)
             uploads.append(upload)
             downloads.append(download)
-            ips = xray_online_ips(xray_address, email) if online_count else []
             all_ips.update(ips)
             complete_ips &= len(ips) == online_count
             details_incomplete |= len(ips) != online_count or (bool(ips) and not name)
@@ -1243,7 +1384,7 @@ def subscription_usage():
                 devices.append(usage_device("xray", email, None, online_count, [], upload, download))
         sources.append({
             "protocol": "xray",
-            "onlineCount": len(all_ips) if identities and complete_ips else counts[0] if len(counts) == 1 else None,
+            "onlineCount": len(all_ips) if xray_identities and complete_ips else counts[0] if len(counts) == 1 else None,
             "uploadBytes": usage_total(uploads),
             "downloadBytes": usage_total(downloads),
         })
@@ -1261,8 +1402,8 @@ def login(environ, start, payload):
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("DELETE FROM login_attempts WHERE requested<=?", (now - 300,))
-        own = db.execute("SELECT COUNT(*) FROM login_attempts WHERE ip_hash=?", (ip,)).fetchone()[0]
-        total = db.execute("SELECT COUNT(*) FROM login_attempts").fetchone()[0]
+        own, total = db.execute("SELECT COUNT(CASE WHEN ip_hash=? THEN 1 END), COUNT(*) FROM login_attempts",
+                                (ip,)).fetchone()
         if own >= 8 or total >= 100:
             return response(start, "429 Too Many Requests", {"error": "尝试过于频繁，请五分钟后重试"}, headers=[("Retry-After", "300")])
         db.execute("INSERT INTO login_attempts VALUES(?,?)", (ip, now))
@@ -1275,7 +1416,7 @@ def login(environ, start, payload):
         return response(start, "401 Unauthorized", {"error": "账号或密码不正确"})
     key, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
     with connect() as db:
-        db.execute("DELETE FROM sessions WHERE expires<=? OR auth_hash IS NULL", (now,))
+        db.execute("DELETE FROM sessions WHERE expires<=?", (now,))
         db.execute("INSERT INTO sessions(hash,csrf,expires,auth_hash) VALUES(?,?,?,?)", (digest(key), csrf, now + 14400, credential_fingerprint(username, encoded)))
         _, base = settings()
         secure = "; Secure" if base.startswith("https://") else ""
@@ -1304,9 +1445,9 @@ def static_file(path, start):
     return response(start, "200 OK", file.read_bytes(), mime)
 
 
-def application(environ, start):
+def application(environ, start, usage_snapshot=None):
     try:
-        return dispatch(environ, start)
+        return dispatch(environ, start, usage_snapshot)
     except (ValueError, json.JSONDecodeError):
         return response(start, "400 Bad Request", {"error": "请求格式不正确"})
     except Exception:
@@ -1382,7 +1523,7 @@ async def chat_socket(scope, receive, send, changed):
                 await send({"type": "websocket.accept"})
                 receiver = asyncio.create_task(receive())
             if initial or page["messages"]:
-                await send({"type": "websocket.send", "text": json.dumps(page)})
+                await send({"type": "websocket.send", "text": json.dumps(page, ensure_ascii=False, separators=(",", ":"))})
 
             catch_up = cursor is not None and page["hasMore"]
             if page["messages"]:
@@ -1413,10 +1554,10 @@ async def chat_socket(scope, receive, send, changed):
 def create_asgi_app():
     from a2wsgi import WSGIMiddleware
 
-    http_app = WSGIMiddleware(application)
-    lock = None
-    payload = None
+    usage_lock = Lock()
+    usage_payload = None
     sampled_at = 0
+    socket_sample_lock = None
     chat_changed = None
 
     def chat_change_event():
@@ -1425,17 +1566,38 @@ def create_asgi_app():
             chat_changed = asyncio.Event()
         return chat_changed
 
-    async def snapshot():
-        nonlocal lock, payload, sampled_at
-        if lock is None:
-            lock = asyncio.Lock()
-        async with lock:
-            if payload is None or time.monotonic() - sampled_at >= USAGE_INTERVAL:
-                payload = await asyncio.to_thread(lambda: json.dumps(subscription_usage()))
+    def usage_snapshot():
+        nonlocal usage_payload, sampled_at
+        # HTTP and WebSocket requests share one sample and one refresh per interval.
+        with usage_lock:
+            if usage_payload is None or time.monotonic() - sampled_at >= USAGE_INTERVAL:
+                usage_payload = json.dumps(subscription_usage(), ensure_ascii=False, separators=(",", ":"))
                 sampled_at = time.monotonic()
-            return payload
+            return usage_payload
+
+    async def snapshot():
+        nonlocal socket_sample_lock
+        if socket_sample_lock is None:
+            socket_sample_lock = asyncio.Lock()
+        # Wait in the event loop when another socket is already fetching a sample.
+        async with socket_sample_lock:
+            return await asyncio.to_thread(usage_snapshot)
+
+    def http_application(environ, start):
+        return application(environ, start, usage_snapshot)
+
+    http_app = WSGIMiddleware(http_application)
 
     async def asgi_app(scope, receive, send):
+        if scope["type"] == "lifespan":
+            await receive()
+            # Keep the WAL open between requests so idle periods do not trigger a checkpoint.
+            with connect() as db:
+                db.execute("SELECT id FROM state WHERE id=1").fetchone()
+                await send({"type": "lifespan.startup.complete"})
+                await receive()
+            await send({"type": "lifespan.shutdown.complete"})
+            return
         if scope["type"] == "websocket":
             if scope["path"] == "/api/chat/ws":
                 await chat_socket(scope, receive, send, chat_change_event)
@@ -1459,9 +1621,8 @@ def create_asgi_app():
     return asgi_app
 
 
-def dispatch(environ, start):
+def dispatch(environ, start, usage_snapshot=None):
     path, method = environ.get("PATH_INFO", "/"), environ.get("REQUEST_METHOD", "GET")
-    directory, base = settings()
     if method not in ("GET", "POST"):
         return response(start, "405 Method Not Allowed", {"error": "不支持的请求方法"})
     if method == "GET" and path == "/healthz":
@@ -1469,17 +1630,20 @@ def dispatch(environ, start):
     if method == "GET" and not path.startswith(("/api/", "/sub/")):
         return static_file(path, start) or response(start, "404 Not Found", {"error": "页面不存在"})
     if method == "POST":
-        if environ.get("HTTP_ORIGIN") != base:
+        if environ.get("HTTP_ORIGIN") != settings()[1]:
             return response(start, "403 Forbidden", {"error": "请求来源不匹配"})
         if path == "/api/session":
             return login(environ, start, body_json(environ))
     with connect() as db:
         if method == "GET" and path.startswith("/sub/"):
-            expected = "/sub/" + db.execute("SELECT token FROM state WHERE id=1").fetchone()[0] + "/clash.yaml"
+            token = db.execute("SELECT token FROM state WHERE id=1").fetchone()[0]
+            expected = "/sub/" + token + "/clash.yaml"
             if not hmac.compare_digest(path.encode(), expected.encode()):
                 return response(start, "404 Not Found", {"error": "订阅链接不存在或已失效"})
-            content = (directory / "client.yaml").read_bytes()
-            db.execute("UPDATE state SET downloads=downloads+1,last_download=? WHERE id=1", (int(time.time()),))
+            content = (settings()[0] / "client.yaml").read_bytes()
+            if not db.execute("UPDATE state SET downloads=downloads+1,last_download=? WHERE id=1 AND token=?",
+                              (int(time.time()), token)).rowcount:
+                return response(start, "404 Not Found", {"error": "订阅链接不存在或已失效"})
             return response(start, "200 OK", content, "application/yaml; charset=utf-8", [
                 ("Content-Disposition", "attachment; filename=zml-proxy"), ("profile-title", "zml-proxy"), ("profile-update-interval", "24")])
         auth = session(environ, db)
@@ -1494,13 +1658,13 @@ def dispatch(environ, start):
         if method == "POST":
             if path == "/api/students/import":
                 return import_students(environ, db, start)
+            if path == "/api/students/import/chunk":
+                return import_chunk(environ, db, start)
             if path == "/api/chat/images/chunk":
                 return upload_chat_image_chunk(environ, db, start, auth)
             payload = body_json(environ)
             if path == "/api/students/import/start":
                 return import_start(db, start, payload)
-            if path == "/api/students/import/chunk":
-                return import_chunk(db, start, payload)
             if path == "/api/students/import/finish":
                 return import_finish(db, start, payload)
             if path == "/api/chat/messages":
@@ -1527,7 +1691,7 @@ def dispatch(environ, start):
                     return start_oss_avatar_upload(start, db, auth, storage)
                 return complete_oss_avatar_upload(start, db, auth, storage, payload.get("uploadId"))
         if path == "/api/user" and method == "GET":
-            return response(start, "200 OK", user_profile(db, auth["csrf"], auth["username"]))
+            return response(start, "200 OK", user_profile(db, auth["csrf"], auth["username"], auth["role"]))
         if path == "/api/users" and method == "GET":
             return response(start, "200 OK", {"users": configured_users(db)})
         if path == "/api/students" and method == "GET":
@@ -1541,11 +1705,12 @@ def dispatch(environ, start):
             direction, cursor = chat_cursor(environ.get("QUERY_STRING", ""))
             return response(start, "200 OK", chat_page(db, auth["username"], direction, cursor))
         if method == "GET" and (match := re.fullmatch(r"/api/chat/images/([0-9]{1,19})(?:/([0-9]{1,2}))?", path)):
-            return serve_chat_image(db, start, int(match[1]), int(match[2] or "0"))
+            return serve_chat_image(environ, db, start, int(match[1]), int(match[2] or "0"))
         if path in ("/api/subscription", "/api/state") and method == "GET":
             return response(start, "200 OK", subscription_state(db))
         if path == "/api/usage" and method == "GET":
-            return response(start, "200 OK", subscription_usage())
+            body = usage_snapshot().encode() if usage_snapshot is not None else subscription_usage()
+            return response(start, "200 OK", body)
         if path == "/api/reset" and method == "POST":
             if payload.get("confirm") is not True:
                 return response(start, "400 Bad Request", {"error": "请确认重置订阅链接"})
@@ -1567,6 +1732,6 @@ if __name__ == "__main__":
     if not args.init:
         import uvicorn
 
-        uvicorn.run(create_asgi_app(), host="127.0.0.1", port=args.port, lifespan="off",
+        uvicorn.run(create_asgi_app(), host="127.0.0.1", port=args.port, lifespan="on",
                     ws="websockets-sansio", ws_max_size=4096, access_log=False,
                     timeout_graceful_shutdown=5)
