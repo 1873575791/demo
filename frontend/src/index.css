@@ -237,15 +237,6 @@ code {
 .site-avatar-change:disabled {
   opacity: 0.55;
 }
-.site-avatar-feedback {
-  padding: 0.45rem 0.65rem 0;
-  color: var(--ui-muted);
-  font-size: 0.8125rem;
-}
-.site-avatar-feedback[role="alert"] {
-  color: #a02139;
-}
-
 .site-logout {
   width: 100%;
   min-height: 2.75rem;
@@ -371,6 +362,25 @@ code {
   opacity: 0.55;
 }
 
+/* Keep Ant Design's solid actions above the base button background reset. */
+button.ant-btn.ant-btn-color-primary.ant-btn-variant-solid:not(:disabled) {
+  background-color: var(--ui-accent);
+  color: #fff;
+}
+
+button.ant-btn.ant-btn-color-primary.ant-btn-variant-solid:not(:disabled):is(:hover, :active) {
+  background-color: var(--ui-accent-hover);
+}
+
+button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled) {
+  background-color: #b42336;
+  color: #fff;
+}
+
+button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):is(:hover, :active) {
+  background-color: #942034;
+}
+
 .ui-label {
   display: block;
   margin-bottom: 0.45rem;
@@ -414,21 +424,6 @@ code {
   background: var(--ui-tint);
 }
 
-.ui-notice {
-  margin: 0 auto 1rem;
-  padding: 0.8rem 1rem;
-  border: 1px solid #cfdafe;
-  border-radius: 10px;
-  background: var(--ui-tint);
-  color: #1b3ba8;
-  font-size: 0.9rem;
-}
-
-.ui-notice-error {
-  border-color: #f2cdd4;
-  background: #fff1f3;
-  color: #98233b;
-}
 .ui-state {
   padding: 3rem 1.25rem;
   text-align: center;
@@ -499,72 +494,151 @@ code {
   white-space: nowrap;
 }
 
-.roster-class-bar,
 .roster-search,
-.roster-toolbar {
+.roster-class-actions,
+.roster-row-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem;
 }
 
-.roster-class-bar,
+.roster-heading {
+  margin-bottom: clamp(1.25rem, 3vw, 2rem);
+}
+
+.roster-summary {
+  margin-top: 0.55rem;
+  font-size: 0.9rem;
+  color: var(--ui-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.roster-summary span {
+  margin-inline: 0.35rem;
+}
+
+.roster-panel {
+  --roster-inset: clamp(0.85rem, 2.5vw, 1.5rem);
+  overflow: hidden;
+}
+
 .roster-search {
   justify-content: space-between;
-  padding: 0.75rem clamp(0.75rem, 2.5vw, 1.5rem);
+  padding: 0.8rem var(--roster-inset);
   border-bottom: 1px solid var(--ui-line);
 }
 
-.roster-tabs {
-  flex: 1 1 auto;
+.roster-class-tabs > .ant-tabs-nav {
+  margin: 0;
+  padding: 0.3rem var(--roster-inset) 0;
+  background: #f8faff;
 }
 
-.roster-search .ui-input {
-  width: min(100%, 18rem);
+.roster-class-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.75rem;
+  padding-inline: var(--roster-inset);
+  border-bottom: 1px solid var(--ui-line);
+  background: #f8faff;
 }
 
-.roster-search .roster-toolbar {
-  margin-inline-start: auto;
+.roster-class-bar > .ant-tabs-nav {
+  min-width: 0;
+  margin: 0;
 }
 
-.roster-empty p {
+.roster-class-bar .ant-tabs-ink-bar {
+  bottom: 0;
+}
+
+.roster-class-actions {
+  justify-content: flex-end;
+  gap: 0.35rem;
+  padding-block: 0.5rem;
+}
+
+.roster-row-actions {
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  gap: 0.25rem;
+}
+
+.roster-tab-name {
+  display: block;
+  max-width: min(15rem, 45vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.roster-search-field {
+  flex: 1 1 12rem;
+  max-width: 22rem;
+}
+
+.roster-search .roster-search-field {
+  min-height: 2.75rem;
+}
+
+.roster-table .ant-table-cell {
+  padding-inline: var(--roster-inset);
+}
+
+.roster-table tbody th {
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.roster-count {
+  padding: 0.85rem var(--roster-inset);
+  border-top: 1px solid var(--ui-line);
+  color: var(--ui-muted);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.roster-empty,
+.roster-empty-action {
+  margin: clamp(0.85rem, 3vw, 1.75rem);
+  padding: clamp(1.75rem, 5vw, 3.25rem) 1rem;
+  border: 1px dashed var(--ui-line);
+  border-radius: 14px;
+  background: #f8faff;
+  text-align: center;
+}
+
+.roster-empty-action p {
   margin-bottom: 1rem;
   color: var(--ui-muted);
 }
 
-.roster-tabs .site-tab {
+.roster-entry-form,
+.roster-delete-copy {
+  padding-block-start: 0.75rem;
   overflow-wrap: anywhere;
-  text-align: start;
 }
 
-.roster-tabs .site-tab[aria-selected="true"] {
-  background: var(--ui-tint);
-  color: var(--ui-accent);
-}
-
-.roster-dialog-fields {
-  display: grid;
-  gap: 1rem;
-  margin-top: 1.25rem;
-}
-
-.roster-dialog-fields .roster-toolbar {
-  justify-content: flex-end;
-}
-
-.roster-dialog-fields .ui-notice {
-  margin: 0;
-}
-
-.roster-file-format {
-  display: block;
-  margin-top: 0.5rem;
+.roster-delete-copy p + p {
+  margin-top: 0.45rem;
   color: var(--ui-muted);
-  font-size: 0.8125rem;
-  line-height: 1.6;
+}
+
+@media (max-width: 47.99rem) {
+  .roster-class-bar {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
 }
 
 @media (max-width: 35rem) {
+  .roster-search-field {
+    flex-basis: 100%;
+    max-width: none;
+  }
+
   .management-row-form {
     width: auto;
     gap: 0.4rem;
@@ -579,10 +653,6 @@ code {
   margin-inline: auto;
   overflow: hidden;
   box-shadow: 0 24px 55px -37px #15254d73;
-}
-
-.site-main-login .ui-notice {
-  max-width: 65rem;
 }
 
 .login-art {
@@ -1457,12 +1527,6 @@ code {
 .admin-chat-actions button {
   min-width: 5rem;
 }
-.admin-chat-error {
-  margin-top: 0.35rem;
-  color: #a02139;
-  font-size: 0.875rem;
-}
-
 @media (min-width: 48rem) {
   .markdown-editor {
     border-right: 1px solid var(--ui-line);
@@ -1478,9 +1542,6 @@ code {
   .login-layout {
     max-width: 30rem;
     min-height: 0;
-  }
-  .site-main-login .ui-notice {
-    max-width: 30rem;
   }
   .login-art {
     height: clamp(10rem, 32vw, 13rem);

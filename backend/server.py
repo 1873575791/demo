@@ -38,7 +38,8 @@ STUDENT_IMPORT_ROWS = 1000
 XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 SHARED_API_PATHS = frozenset({
     "/api/user", "/api/user/avatar", "/api/user/avatar/upload", "/api/user/avatar/complete",
-    "/api/logout", "/api/students", "/api/students/classes", "/api/students/import", "/api/attendance",
+    "/api/logout", "/api/students", "/api/students/delete", "/api/students/classes", "/api/students/classes/delete",
+    "/api/students/import", "/api/attendance",
 })
 COOKIE = "vpn_session"
 ITERATIONS = 600_000
@@ -269,10 +270,12 @@ def initialize():
         db.execute("""CREATE TABLE IF NOT EXISTS user_roles (
             username TEXT PRIMARY KEY, role TEXT NOT NULL CHECK(role IN ('admin', 'teacher')))""")
         db.execute("""CREATE TABLE IF NOT EXISTS students (
-            id INTEGER PRIMARY KEY, name TEXT NOT NULL, class_name TEXT NOT NULL)""")
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL, class_name TEXT NOT NULL, deleted_at INTEGER)""")
+        if "deleted_at" not in {row[1] for row in db.execute("PRAGMA table_info(students)")}:
+            db.execute("ALTER TABLE students ADD COLUMN deleted_at INTEGER")
         db.execute("CREATE TABLE IF NOT EXISTS student_classes (name TEXT PRIMARY KEY NOT NULL)")
         db.execute("""INSERT OR IGNORE INTO student_classes(name)
-                      SELECT DISTINCT class_name FROM students WHERE class_name <> ''""")
+                      SELECT DISTINCT class_name FROM students WHERE class_name <> '' AND deleted_at IS NULL""")
         db.execute("""CREATE TABLE IF NOT EXISTS student_imports (
             class_name TEXT NOT NULL, digest TEXT NOT NULL,
             PRIMARY KEY (class_name, digest))""")
@@ -300,11 +303,16 @@ def response(start, status, body, content_type="application/json; charset=utf-8"
         body = json.dumps(body, ensure_ascii=False).encode()
     storage = avatar_storage() if content_type.startswith("text/html") else None
     connect_origin = f" {storage.origin}" if storage else ""
+    style_nonce = ""
+    if content_type.startswith("text/html") and b"__ZML_STYLE_NONCE__" in body:
+        nonce = secrets.token_urlsafe(18)
+        body = body.replace(b"__ZML_STYLE_NONCE__", nonce.encode("ascii"))
+        style_nonce = f" 'nonce-{nonce}'"
     security = [
         ("Content-Type", content_type), ("Content-Length", str(len(body))),
         ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
         ("Referrer-Policy", "no-referrer"), ("X-Frame-Options", "DENY"),
-        ("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        ("Content-Security-Policy", f"default-src 'self'; script-src 'self'; style-src 'self'{style_nonce}; img-src 'self' data:; "
          f"connect-src 'self'{connect_origin}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
     ]
     start(status, security + (headers or []))
@@ -366,10 +374,17 @@ def update_user_role(db, start, auth, payload):
 
 
 def students(db, day=None):
-    rows = db.execute("""SELECT students.id, name, class_name AS className, attendance.status
+    rows = db.execute("""SELECT students.id, name, class_name AS className, attendance.status, students.deleted_at
                          FROM students LEFT JOIN attendance ON student_id=students.id AND day=?
+                         WHERE students.deleted_at IS NULL OR attendance.status IS NOT NULL
                          ORDER BY students.id""", (day,))
-    return {"students": [dict(row) for row in rows]}
+    roster = []
+    for row in rows:
+        student = dict(row)
+        if student.pop("deleted_at") is not None:
+            student["deleted"] = True
+        roster.append(student)
+    return {"students": roster}
 
 
 def valid_student_id(value):
@@ -394,19 +409,43 @@ def student_class_exists(db, name):
     return bool(db.execute("SELECT 1 FROM student_classes WHERE name=?", (name,)).fetchone())
 
 
+def delete_student_class(db, start, payload):
+    name = payload.get("name")
+    if not roster_name(name):
+        return response(start, "400 Bad Request", {"error": "请选择要删除的班级"})
+    name = name.strip()
+    if not db.execute("DELETE FROM student_classes WHERE name=?", (name,)).rowcount:
+        return response(start, "404 Not Found", {"error": "班级不存在或已删除"})
+    moved = db.execute("UPDATE students SET class_name='' WHERE class_name=? AND deleted_at IS NULL", (name,)).rowcount
+    db.execute("DELETE FROM student_imports WHERE class_name=?", (name,))
+    return response(start, "200 OK", {"name": name, "unassignedCount": moved})
+
+
 def save_student(db, start, payload):
     student_id = payload.get("id")
     name, class_name = payload.get("name"), payload.get("className")
     if not roster_name(name) or (student_id is not None and not valid_student_id(student_id)):
         return response(start, "400 Bad Request", {"error": "请输入有效的学生姓名，长度最多 60 个字符"})
+    db.execute("BEGIN IMMEDIATE")
     if not roster_name(class_name) or not student_class_exists(db, class_name.strip()):
         return response(start, "400 Bad Request", {"error": "请先创建并选择班级"})
     name, class_name = name.strip(), class_name.strip()
     if student_id is None:
         student_id = db.execute("INSERT INTO students(name,class_name) VALUES(?,?)", (name, class_name)).lastrowid
-    elif not db.execute("UPDATE students SET name=?,class_name=? WHERE id=?", (name, class_name, student_id)).rowcount:
+    elif not db.execute("UPDATE students SET name=?,class_name=? WHERE id=? AND deleted_at IS NULL", (name, class_name, student_id)).rowcount:
         return response(start, "404 Not Found", {"error": "学生不存在"})
     return response(start, "200 OK", {"id": student_id, "name": name, "className": class_name})
+
+
+def delete_student(db, start, payload):
+    student_id = payload.get("id")
+    if not valid_student_id(student_id):
+        return response(start, "400 Bad Request", {"error": "请选择要删除的学生"})
+    deleted = db.execute("UPDATE students SET deleted_at=COALESCE(deleted_at,?) WHERE id=?",
+                         (int(time.time()), student_id)).rowcount
+    if not deleted:
+        return response(start, "404 Not Found", {"error": "学生不存在"})
+    return response(start, "200 OK", {"id": student_id})
 
 
 class StudentImportError(ValueError):
@@ -520,6 +559,9 @@ def import_students(environ, db, start):
             IndexError, KeyError, RuntimeError, ValueError):
         return response(start, "400 Bad Request", {"error": "无法读取表格，请检查文件格式"})
     file_digest = hashlib.sha256(contents).hexdigest()
+    db.execute("BEGIN IMMEDIATE")
+    if not student_class_exists(db, class_name):
+        return response(start, "400 Bad Request", {"error": "班级已删除，请重新选择班级"})
     inserted = db.execute("""INSERT INTO student_imports(class_name,digest) VALUES(?,?)
                           ON CONFLICT DO NOTHING""", (class_name, file_digest)).rowcount
     if inserted:
@@ -538,7 +580,8 @@ def mark_attendance(db, start, payload):
     student_id, status = payload.get("studentId"), payload.get("status")
     if not valid_student_id(student_id) or "status" not in payload or status not in (*ATTENDANCE_STATUSES, None):
         return response(start, "400 Bad Request", {"error": "请选择有效的学生和出勤状态"})
-    if not db.execute("SELECT 1 FROM students WHERE id=?", (student_id,)).fetchone():
+    db.execute("BEGIN IMMEDIATE")
+    if not db.execute("SELECT 1 FROM students WHERE id=? AND deleted_at IS NULL", (student_id,)).fetchone():
         return response(start, "404 Not Found", {"error": "学生不存在"})
     if status is None:
         db.execute("DELETE FROM attendance WHERE day=? AND student_id=?", (day, student_id))
@@ -1178,8 +1221,12 @@ def dispatch(environ, start):
                 return update_user_role(db, start, auth, payload)
             if path == "/api/students":
                 return save_student(db, start, payload)
+            if path == "/api/students/delete":
+                return delete_student(db, start, payload)
             if path == "/api/students/classes":
                 return save_student_class(db, start, payload)
+            if path == "/api/students/classes/delete":
+                return delete_student_class(db, start, payload)
             if path == "/api/attendance":
                 return mark_attendance(db, start, payload)
             if path in ("/api/user/avatar/upload", "/api/user/avatar/complete"):

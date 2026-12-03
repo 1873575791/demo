@@ -2,6 +2,7 @@ import { useCallback, useDeferredValue, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
+import { useAppMessage } from "./MessageProvider";
 import "highlight.js/styles/github-dark.css";
 
 const sampleMarkdown = `# Markdown 文档
@@ -46,17 +47,17 @@ const components = {
 const action = "ui-button ui-button-secondary";
 
 export default function MarkdownViewer() {
+  const message = useAppMessage();
   const [content, setContent] = useState("");
   const [fileName, setFileName] = useState("");
   const [activePane, setActivePane] = useState("editor");
-  const [error, setError] = useState("");
   const preview = useDeferredValue(content);
   const fileInputRef = useRef(null);
 
   const loadFile = useCallback((file) => {
     if (!file) return;
     if (!file.name.toLowerCase().endsWith(".md")) {
-      setError("请选择 .md 格式的文件。");
+      message.warning("请选择 .md 格式的文件。");
       return;
     }
     const reader = new FileReader();
@@ -64,11 +65,10 @@ export default function MarkdownViewer() {
       setContent(String(reader.result ?? ""));
       setFileName(file.name);
       setActivePane("preview");
-      setError("");
     };
-    reader.onerror = () => setError("文件读取失败，请重新选择。");
+    reader.onerror = () => message.error("文件读取失败，请重新选择。");
     reader.readAsText(file);
-  }, []);
+  }, [message]);
 
   return (
     <section aria-labelledby="markdown-title">
@@ -88,7 +88,6 @@ export default function MarkdownViewer() {
             onClick={() => {
               setContent(sampleMarkdown);
               setFileName("");
-              setError("");
             }}
           >
             载入示例
@@ -108,7 +107,6 @@ export default function MarkdownViewer() {
               setContent("");
               setFileName("");
               setActivePane("editor");
-              setError("");
             }}
           >
             清空
@@ -126,11 +124,6 @@ export default function MarkdownViewer() {
           />
         </div>
       </div>
-      {error ? (
-        <p role="alert" className="ui-notice ui-notice-error">
-          {error}
-        </p>
-      ) : null}
       <div className="ui-panel markdown-workbench">
         <div
           className="markdown-tabs grid grid-cols-2 gap-2 md:hidden"

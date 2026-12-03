@@ -5,10 +5,11 @@ import { request } from "./api";
 import { avatarTypes, prepareAvatar, uploadAvatarToOss } from "./avatar";
 import AdminChat from "./AdminChat";
 import { Attendance, UserManagement } from "./Management";
-import StudentManagement from "./StudentManagement";
+import { useAppMessage, useDialogMessage } from "./MessageProvider";
 import SubscriptionUsage from "./SubscriptionUsage";
 
 const MarkdownViewer = lazy(() => import("./MarkdownViewer"));
+const StudentManagement = lazy(() => import("./StudentManagement"));
 
 const date = new Intl.DateTimeFormat("zh-CN", {
   dateStyle: "medium",
@@ -33,7 +34,11 @@ const legacyExamples = legacyExamplePaths.map((path) => `/${path.toLowerCase()}`
 
 function ConsolePage({ page: Page }) {
   const session = useOutletContext();
-  return <Page {...session} />;
+  return (
+    <Suspense fallback={<p role="status" className="ui-panel ui-state">正在加载页面…</p>}>
+      <Page {...session} />
+    </Suspense>
+  );
 }
 
 export const consolePageRoutes = adminTabs.filter(({ page }) => page).map(({ to, page }) => ({
@@ -59,7 +64,8 @@ function canAccess(path, tabs) {
   ));
 }
 
-export function Login({ onLogin, notify }) {
+export function Login({ onLogin }) {
+  const message = useAppMessage();
   const [pending, setPending] = useState(false);
   const [visible, setVisible] = useState(false);
   async function submit(event) {
@@ -68,7 +74,6 @@ export function Login({ onLogin, notify }) {
     const form = event.currentTarget;
     const values = new FormData(form);
     setPending(true);
-    notify(null);
     try {
       const session = await request("/api/session", {
         data: {
@@ -79,7 +84,7 @@ export function Login({ onLogin, notify }) {
       form.reset();
       onLogin(session);
     } catch (error) {
-      notify({ text: error.message, error: true });
+      message.error(error.message);
     } finally {
       setPending(false);
     }
@@ -153,13 +158,14 @@ export function Login({ onLogin, notify }) {
   );
 }
 
-function Dashboard({ csrf, onSessionExpired, notify, pending, setPending }) {
+function Dashboard({ csrf, onSessionExpired, pending, setPending }) {
+  const message = useAppMessage();
   const [subscription, setSubscription] = useState(null);
-  const [loadError, setLoadError] = useState("");
+  const [loadFailed, setLoadFailed] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [revealed, setRevealed] = useState(false);
-  const [resetError, setResetError] = useState("");
   const dialog = useRef(null);
+  const [dialogMessage, dialogMessageHolder] = useDialogMessage(dialog);
   const link = useRef(null);
   const [selectLink, setSelectLink] = useState(false);
   useEffect(() => {
@@ -171,10 +177,13 @@ function Dashboard({ csrf, onSessionExpired, notify, pending, setPending }) {
       .catch((error) => {
         if (controller.signal.aborted) return;
         if (error.status === 401) onSessionExpired();
-        else setLoadError(error.message);
+        else {
+          setLoadFailed(true);
+          message.error(error.message);
+        }
       });
     return () => controller.abort();
-  }, [loadAttempt, onSessionExpired]);
+  }, [loadAttempt, message, onSessionExpired]);
 
   useEffect(() => {
     if (selectLink) {
@@ -186,18 +195,17 @@ function Dashboard({ csrf, onSessionExpired, notify, pending, setPending }) {
   async function copy() {
     try {
       await navigator.clipboard.writeText(subscription.subscriptionUrl);
-      notify({ text: "订阅链接已复制。" });
+      message.success("订阅链接已复制。");
     } catch {
       setRevealed(true);
       setSelectLink(true);
-      notify({ text: "请复制已选中的订阅链接。" });
+      message.info("请复制已选中的订阅链接。");
     }
   }
   async function resetSubscription() {
     if (pending) return;
     setPending("reset");
-    setResetError("");
-    notify(null);
+    dialogMessage.destroy();
     try {
       const value = await request("/api/reset", {
         data: { confirm: true },
@@ -206,23 +214,22 @@ function Dashboard({ csrf, onSessionExpired, notify, pending, setPending }) {
       setSubscription(value);
       setRevealed(false);
       dialog.current?.close();
-      notify({ text: "订阅链接已重置，请将新链接更新到 Clash Verge。" });
+      message.success("订阅链接已重置，请将新链接更新到 Clash Verge。");
     } catch (error) {
       if (error.status === 401) onSessionExpired();
-      else setResetError(error.message);
+      else dialogMessage.error(error.message);
     } finally {
       setPending(null);
     }
   }
-  if (loadError) {
+  if (loadFailed) {
     return (
       <div className="ui-panel ui-state">
-        <p role="alert">{loadError}</p>
         <button
           type="button"
-          className={`${secondary} mt-5`}
+          className={secondary}
           onClick={() => {
-            setLoadError("");
+            setLoadFailed(false);
             setLoadAttempt((attempt) => attempt + 1);
           }}
         >
@@ -287,7 +294,7 @@ function Dashboard({ csrf, onSessionExpired, notify, pending, setPending }) {
               <button
                 type="button"
                 onClick={() => {
-                  setResetError("");
+                  dialogMessage.destroy();
                   dialog.current.showModal();
                 }}
                 disabled={Boolean(pending)}
@@ -360,6 +367,7 @@ function Dashboard({ csrf, onSessionExpired, notify, pending, setPending }) {
         }}
         className="ui-panel confirm-dialog"
       >
+        {dialogMessageHolder}
         <h2 id="reset-title" className="ui-section-title">
           重置订阅链接？
         </h2>
@@ -367,11 +375,6 @@ function Dashboard({ csrf, onSessionExpired, notify, pending, setPending }) {
           旧链接会立即失效。重置后，请在 Clash Verge
           中换成新链接。已下载的节点配置仍然有效。
         </p>
-        {resetError ? (
-          <p role="alert" className="mt-4 text-sm text-red-600">
-            {resetError}
-          </p>
-        ) : null}
         <div className="mt-6 grid gap-3 sm:grid-cols-2">
           <button
             type="button"
@@ -406,8 +409,8 @@ function Avatar({ url }) {
 }
 
 function AccountMenu({ profile, pending, onChangeAvatar, onLogout }) {
+  const message = useAppMessage();
   const [open, setOpen] = useState(false);
-  const [avatarFeedback, setAvatarFeedback] = useState(null);
   const account = useRef(null);
   const trigger = useRef(null);
   const fileInput = useRef(null);
@@ -447,12 +450,11 @@ function AccountMenu({ profile, pending, onChangeAvatar, onLogout }) {
     event.currentTarget.value = "";
     if (!file) return;
 
-    setAvatarFeedback(null);
     try {
       await onChangeAvatar(file);
-      setAvatarFeedback({ text: "头像已更新。" });
+      message.success("头像已更新。");
     } catch (error) {
-      setAvatarFeedback({ text: error.message, error: true });
+      if (error.status !== 401) message.error(error.message);
     }
   }
 
@@ -495,14 +497,6 @@ function AccountMenu({ profile, pending, onChangeAvatar, onLogout }) {
             {pending === "avatar" ? "上传中…" : "更换头像"}
           </button>
         </div>
-        {avatarFeedback && (
-          <p
-            role={avatarFeedback.error ? "alert" : "status"}
-            className="site-avatar-feedback"
-          >
-            {avatarFeedback.text}
-          </p>
-        )}
         <button
           type="button"
           disabled={Boolean(pending)}
@@ -517,9 +511,9 @@ function AccountMenu({ profile, pending, onChangeAvatar, onLogout }) {
 }
 
 export default function Console() {
+  const message = useAppMessage();
   const [profile, setProfile] = useState(undefined);
   const [pending, setPending] = useState(null);
-  const [notice, notify] = useState(null);
   const [failure, setFailure] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
@@ -528,8 +522,8 @@ export default function Console() {
   const allowed = profile && canAccess(path, tabs);
   const onSessionExpired = useCallback(() => {
     setProfile(null);
-    notify({ text: "登录已过期，请重新登录。", error: true });
-  }, []);
+    message.error({ content: "登录已过期，请重新登录。", key: "session-expired" });
+  }, [message]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -542,11 +536,11 @@ export default function Console() {
         if (error.status === 401) setProfile(null);
         else {
           setFailure(true);
-          notify({ text: error.message, error: true });
+          message.error(error.message);
         }
       });
     return () => controller.abort();
-  }, []);
+  }, [message]);
 
   const csrf = profile?.csrf;
   useEffect(() => {
@@ -607,14 +601,13 @@ export default function Console() {
   async function logout() {
     if (pending) return;
     setPending("logout");
-    notify(null);
     try {
       await request("/api/logout", { data: {}, csrf: profile.csrf });
       setProfile(null);
-      notify({ text: "已退出登录。" });
+      message.success("已退出登录。");
     } catch (error) {
       if (error.status === 401) onSessionExpired();
-      else notify({ text: error.message, error: true });
+      else message.error(error.message);
     } finally {
       setPending(null);
     }
@@ -635,7 +628,6 @@ export default function Console() {
                     key={item.to}
                     to={item.to}
                     className="site-tab"
-                    onClick={() => notify(null)}
                   >
                     {item.label}
                   </NavLink>
@@ -654,14 +646,6 @@ export default function Console() {
       <main
         className={`ui-container site-main${profile === null ? " site-main-login" : ""}`}
       >
-        {notice ? (
-          <p
-            role={notice.error ? "alert" : "status"}
-            className={`ui-notice${notice.error ? " ui-notice-error" : ""}`}
-          >
-            {notice.text}
-          </p>
-        ) : null}
         {failure ? (
           <div className="ui-panel ui-state">
             <h1 className="ui-section-title">暂时无法连接管理服务</h1>
@@ -678,9 +662,9 @@ export default function Console() {
             正在连接管理台…
           </p>
         ) : profile === null ? (
-          <Login onLogin={setProfile} notify={notify} />
+          <Login onLogin={setProfile} />
         ) : allowed ? (
-          <Outlet context={{ profile, csrf, onSessionExpired, notify, pending, setPending, onRoleChange: changeOwnRole }} />
+          <Outlet context={{ profile, csrf, onSessionExpired, pending, setPending, onRoleChange: changeOwnRole }} />
         ) : null}
       </main>
       <footer className="ui-container site-footer">

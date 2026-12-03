@@ -7,7 +7,9 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter, useRoutes } from "react-router-dom";
+import { ConfigProvider } from "antd";
 import Console, { consolePageRoutes } from "./Console";
+import { MessageProvider } from "./MessageProvider";
 import { prepareAvatar } from "./avatar";
 
 jest.mock("./avatar", () => ({
@@ -29,9 +31,13 @@ function open(path) {
     ] }]);
   }
   render(
-    <MemoryRouter initialEntries={[path]}>
-      <TestRoutes />
-    </MemoryRouter>,
+    <ConfigProvider theme={{ zeroRuntime: true, token: { motion: false } }}>
+      <MessageProvider>
+        <MemoryRouter initialEntries={[path]}>
+          <TestRoutes />
+        </MemoryRouter>
+      </MessageProvider>
+    </ConfigProvider>,
   );
 }
 
@@ -109,7 +115,7 @@ test.each(["teacher", "admin"])("opens the same student management actions for %
   }));
   open("/students");
   await screen.findByRole("rowheader", { name: "张三" });
-  for (const name of ["新建班级", "添加学生", "导入学生", "编辑 张三"]) {
+  for (const name of ["新建班级", "删除班级", "添加学生", "导入学生", "编辑 张三", "删除 张三"]) {
     expect(screen.getByRole("button", { name })).toBeEnabled();
   }
 });
@@ -128,7 +134,7 @@ test("lets an administrator list accounts and save a role change", async () => {
   const row = within(await screen.findByRole("row", { name: /18000000002/ }));
   fireEvent.change(row.getByRole("combobox"), { target: { value: "teacher" } });
   fireEvent.click(row.getByRole("button", { name: "保存角色" }));
-  expect(await screen.findByRole("status")).toHaveTextContent("角色更新为教师");
+  expect((await screen.findByText(/角色更新为教师/)).closest(".ant-message")).toBeInTheDocument();
   expect(global.fetch).toHaveBeenCalledWith("/api/users/role", expect.objectContaining({
     method: "POST",
     body: JSON.stringify({ username: teacher.username, role: "teacher" }),
@@ -435,7 +441,7 @@ test("updates both account avatars through the authenticated profile endpoint", 
   fireEvent.change(within(navigation).getByLabelText("选择头像图片"), {
     target: { files: [file] },
   });
-  expect(await within(navigation).findByText("头像已更新。")).toBeVisible();
+  expect((await screen.findByText("头像已更新。")).closest(".ant-message")).toBeInTheDocument();
   expect(prepareAvatar).toHaveBeenCalledWith(file);
   expect(global.fetch).toHaveBeenCalledWith(
     "/api/user/avatar",

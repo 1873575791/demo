@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { request } from "./api";
+import { useAppMessage } from "./MessageProvider";
 
 const messagesPath = "/api/chat/messages";
 const handshakeTimeout = 5000;
@@ -23,15 +24,14 @@ function mergeMessages(current, incoming) {
 }
 
 export default function AdminChat({ csrf, onSessionExpired }) {
+  const feedback = useAppMessage();
   const [messages, setMessages] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [connection, setConnection] = useState("connecting");
   const [hasOlder, setHasOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [historyError, setHistoryError] = useState("");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState("");
   const controller = useRef(null);
   const composer = useRef(null);
   const log = useRef(null);
@@ -70,7 +70,7 @@ export default function AdminChat({ csrf, onSessionExpired }) {
       } catch (error) {
         if (signal.aborted) return;
         if (error.status === 401) onSessionExpired();
-        else setHistoryError(error.message);
+        else feedback.error(error.message);
       }
     }
 
@@ -127,7 +127,7 @@ export default function AdminChat({ csrf, onSessionExpired }) {
         socket.close();
       }
     };
-  }, [onSessionExpired]);
+  }, [feedback, onSessionExpired]);
 
   useLayoutEffect(() => {
     const viewport = log.current;
@@ -143,7 +143,6 @@ export default function AdminChat({ csrf, onSessionExpired }) {
     if (loadingOlder || !hasOlder || !messages.length) return;
     const { signal } = controller.current;
     setLoadingOlder(true);
-    setHistoryError("");
     try {
       const page = await request(`${messagesPath}?before=${messages[0].id}`, {
         signal,
@@ -157,7 +156,7 @@ export default function AdminChat({ csrf, onSessionExpired }) {
     } catch (error) {
       if (signal.aborted) return;
       if (error.status === 401) onSessionExpired();
-      else setHistoryError(error.message);
+      else feedback.error(error.message);
     } finally {
       if (!signal.aborted) setLoadingOlder(false);
     }
@@ -169,7 +168,6 @@ export default function AdminChat({ csrf, onSessionExpired }) {
     if (!text || sending) return;
     const { signal } = controller.current;
     setSending(true);
-    setSendError("");
     try {
       if (sendAttempt.current?.text !== text) {
         const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -192,7 +190,7 @@ export default function AdminChat({ csrf, onSessionExpired }) {
     } catch (error) {
       if (signal.aborted) return;
       if (error.status === 401) onSessionExpired();
-      else setSendError(error.message);
+      else feedback.error(error.message);
     } finally {
       if (!signal.aborted) setSending(false);
     }
@@ -237,11 +235,6 @@ export default function AdminChat({ csrf, onSessionExpired }) {
               {loadingOlder ? "正在加载…" : "加载更早消息"}
             </button>
           </div>
-        )}
-        {historyError && (
-          <p role="alert" className="admin-chat-error">
-            {historyError}
-          </p>
         )}
         {messages.length ? (
           <ol className="admin-chat-messages">
@@ -294,11 +287,6 @@ export default function AdminChat({ csrf, onSessionExpired }) {
             }
           }}
         />
-        {sendError && (
-          <p role="alert" className="admin-chat-error">
-            {sendError}
-          </p>
-        )}
         <div className="admin-chat-actions">
           <span className="admin-chat-shortcuts">
             Enter 发送 · Shift + Enter 换行

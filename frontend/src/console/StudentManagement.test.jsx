@@ -1,15 +1,15 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { ConfigProvider } from "antd";
 import StudentManagement from "./StudentManagement";
-
-beforeEach(() => {
-  // jsdom has the dialog element but does not implement its modal methods.
-  HTMLDialogElement.prototype.showModal = function () { this.setAttribute("open", ""); };
-  HTMLDialogElement.prototype.close = function () { this.removeAttribute("open"); };
-});
+import { MessageProvider } from "./MessageProvider";
 
 function open() {
-  render(<StudentManagement csrf="test-csrf" onSessionExpired={jest.fn()} />);
+  render(
+    <ConfigProvider theme={{ zeroRuntime: true, token: { motion: false } }}>
+      <MessageProvider><StudentManagement csrf="test-csrf" onSessionExpired={jest.fn()} /></MessageProvider>
+    </ConfigProvider>,
+  );
 }
 
 test("requires a class before opening student entry and shows new students in their class tab", async () => {
@@ -31,19 +31,21 @@ test("requires a class before opening student entry and shows new students in th
   expect(screen.queryByRole("button", { name: "添加学生" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "导入学生" })).not.toBeInTheDocument();
 
-  fireEvent.click(within(emptyHint.parentElement).getByRole("button", { name: "新建班级" }));
+  fireEvent.click(within(emptyHint.closest(".ant-empty")).getByRole("button", { name: "新建班级" }));
   let dialog = within(screen.getByRole("dialog", { name: "新建班级" }));
   fireEvent.change(dialog.getByLabelText("班级名称"), { target: { value: "一班" } });
   fireEvent.click(dialog.getByRole("button", { name: "保存" }));
-  const classBar = within(await screen.findByRole("group", { name: "班级切换" }));
-  expect(classBar.getByRole("tab", { name: "一班" })).toHaveAttribute("aria-selected", "true");
+  const classBar = within(await screen.findByRole("group", { name: "班级操作" }));
+  expect(screen.getByRole("tab", { name: "一班" })).toHaveAttribute("aria-selected", "true");
   expect(classBar.getByRole("button", { name: "新建班级" })).toBeEnabled();
-
   const search = within(screen.getByRole("search", { name: "学生搜索" }));
-  expect(search.getByRole("button", { name: "导入学生" })).toBeEnabled();
-  fireEvent.click(search.getByRole("button", { name: "添加学生" }));
+  expect(search.queryByRole("button", { name: "导入学生" })).not.toBeInTheDocument();
+  expect(classBar.getByRole("button", { name: "导入学生" })).toBeEnabled();
+  const addStudent = classBar.getByRole("button", { name: "添加学生" });
+  expect(addStudent).toHaveClass("ant-btn-color-primary", "ant-btn-variant-solid");
+  fireEvent.click(addStudent);
   dialog = within(screen.getByRole("dialog", { name: "添加学生" }));
-  expect(dialog.getByLabelText("班级")).toHaveValue("一班");
+  expect(dialog.getByText("一班")).toBeInTheDocument();
   fireEvent.change(dialog.getByLabelText("姓名"), { target: { value: "张三" } });
   fireEvent.click(dialog.getByRole("button", { name: "保存" }));
   expect(await screen.findByRole("rowheader", { name: "张三" })).toBeInTheDocument();
@@ -68,23 +70,100 @@ test("switches class rosters and assigns an imported file to the selected class"
   fireEvent.change(search, { target: { value: " 王 " } });
   expect(screen.getByRole("rowheader", { name: "王五" })).toBeInTheDocument();
   expect(screen.queryByText("张三")).not.toBeInTheDocument();
-  const first = screen.getByRole("tab", { name: "一班" });
-  fireEvent.keyDown(first, { key: "ArrowRight" });
+  fireEvent.click(screen.getByRole("tab", { name: "二班" }));
   expect(screen.getByRole("tab", { name: "二班" })).toHaveAttribute("aria-selected", "true");
-  expect(search).toHaveValue("");
+  expect(screen.getByRole("searchbox", { name: "按姓名搜索" })).toHaveValue("");
   expect(screen.getByRole("rowheader", { name: "李四" })).toBeInTheDocument();
   expect(screen.queryByText("张三")).not.toBeInTheDocument();
 
   fireEvent.click(screen.getByRole("button", { name: "导入学生" }));
-  const dialog = within(screen.getByRole("dialog", { name: "导入学生" }));
-  expect(dialog.getByLabelText("导入到班级")).toHaveValue("二班");
+  const modal = screen.getByRole("dialog", { name: "导入学生" });
+  const dialog = within(modal);
+  expect(dialog.getByText("二班")).toBeInTheDocument();
   const file = new File(["姓名\n王五\n"], "students.csv", { type: "text/csv" });
-  userEvent.upload(dialog.getByLabelText("表格文件"), file);
+  await act(async () => userEvent.upload(modal.querySelector('input[type="file"]'), file));
+  await dialog.findByText("students.csv");
   fireEvent.click(dialog.getByRole("button", { name: "确认导入" }));
-  await screen.findByText("已导入 1 名学生到「二班」。");
+  expect((await screen.findByText("已导入 1 名学生到「二班」。")).closest(".ant-message")).toBeInTheDocument();
   await waitFor(() => expect(screen.getByRole("tab", { name: "二班" })).toHaveAttribute("aria-selected", "true"));
   expect(global.fetch).toHaveBeenCalledWith(`/api/students/import?className=${encodeURIComponent("二班")}`, expect.objectContaining({
     method: "POST",
     headers: expect.objectContaining({ "Content-Type": "text/csv", "X-CSRF-Token": "test-csrf" }),
+  }));
+});
+
+test("uses a message for the server error and keeps the form open", async () => {
+  global.fetch = jest.fn(async (path) => path === "/api/students" ? {
+    ok: true, json: async () => ({ classes: ["一班"], students: [] }),
+  } : {
+    ok: false, status: 409, json: async () => ({ error: "该班级已存在" }),
+  });
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "新建班级" }));
+  const dialog = screen.getByRole("dialog", { name: "新建班级" });
+  fireEvent.change(within(dialog).getByLabelText("班级名称"), { target: { value: "一班" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "保存" }));
+  const error = await screen.findByText("该班级已存在");
+  expect(error.closest(".ant-message")).toBeInTheDocument();
+  expect(within(dialog).getByLabelText("班级名称")).toHaveValue("一班");
+});
+
+test("requires confirmation before deleting a class and displays its students as unassigned", async () => {
+  const roster = { classes: ["一班"], students: [{ id: 1, name: "张三", className: "一班" }] };
+  global.fetch = jest.fn(async (path) => {
+    if (path === "/api/students/classes/delete") {
+      roster.classes = [];
+      roster.students[0].className = "";
+      return { ok: true, json: async () => ({ name: "一班", unassignedCount: 1 }) };
+    }
+    return { ok: true, json: async () => roster };
+  });
+  open();
+  const remove = await screen.findByRole("button", { name: "删除班级" });
+  fireEvent.click(remove);
+  let dialog = within(screen.getByRole("dialog", { name: "删除班级" }));
+  expect(dialog.getByText(/已有点名记录会保留/)).toBeInTheDocument();
+  fireEvent.click(dialog.getByRole("button", { name: "取消" }));
+  expect(global.fetch).not.toHaveBeenCalledWith("/api/students/classes/delete", expect.anything());
+
+  fireEvent.click(remove);
+  dialog = within(screen.getByRole("dialog", { name: "删除班级" }));
+  fireEvent.click(dialog.getByRole("button", { name: "确认删除" }));
+  const unassigned = await screen.findByRole("tab", { name: "未分班学生" });
+  expect(unassigned).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByRole("rowheader", { name: "张三" })).toBeInTheDocument();
+  expect(screen.queryByRole("tab", { name: "一班" })).not.toBeInTheDocument();
+});
+
+test("deletes only the selected student after confirmation from the unassigned roster", async () => {
+  const roster = { classes: [], students: [
+    { id: 1, name: "张三", className: "" },
+    { id: 2, name: "李四", className: "" },
+  ] };
+  global.fetch = jest.fn(async (path, options) => {
+    if (path === "/api/students/delete") {
+      const { id } = JSON.parse(options.body);
+      roster.students = roster.students.filter((student) => student.id !== id);
+      return { ok: true, json: async () => ({ id }) };
+    }
+    return { ok: true, json: async () => roster };
+  });
+  open();
+  const remove = await screen.findByRole("button", { name: "删除 张三" });
+  fireEvent.click(remove);
+  let dialog = within(screen.getByRole("dialog", { name: "删除学生" }));
+  expect(dialog.getByText(/已有点名记录会保留/)).toBeInTheDocument();
+  fireEvent.click(dialog.getByRole("button", { name: "取消" }));
+  expect(global.fetch).not.toHaveBeenCalledWith("/api/students/delete", expect.anything());
+
+  fireEvent.click(remove);
+  dialog = within(screen.getByRole("dialog", { name: "删除学生" }));
+  fireEvent.click(dialog.getByRole("button", { name: "确认删除" }));
+  await screen.findByText("已删除学生「张三」。");
+  expect(await screen.findByRole("rowheader", { name: "李四" })).toBeInTheDocument();
+  expect(screen.queryByRole("rowheader", { name: "张三" })).not.toBeInTheDocument();
+  expect(global.fetch).toHaveBeenCalledWith("/api/students/delete", expect.objectContaining({
+    method: "POST", body: JSON.stringify({ id: 1 }),
+    headers: expect.objectContaining({ "X-CSRF-Token": "test-csrf" }),
   }));
 });

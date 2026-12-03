@@ -167,8 +167,21 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual([(row["name"], row["status"]) for row in teacher_attendance["students"]],
                          [("张三", "leave"), ("李四", None)])
 
+        delete = "/api/students/classes/delete"
+        self.assertEqual(self.call(delete, "POST", {"name": "二班"}, cookie=teacher["cookie"])["status"], 403)
+        removed = self.call(delete, "POST", {"name": "二班"}, **teacher)
+        self.assertEqual(json.loads(removed["body"]), {"name": "二班", "unassignedCount": 1})
+        server.initialize()
+        self.assertEqual(json.loads(self.call(roster, **teacher)["body"])["classes"], ["一班"])
+        previous_student = json.loads(self.call(attendance, query="date=2026-12-03", **teacher)["body"])["students"][0]
+        self.assertEqual(previous_student, {**student, "className": "", "status": "leave"})
+        self.assertEqual(self.call(roster, "POST", {"name": "王五", "className": "二班"}, **teacher)["status"], 400)
+        self.assertEqual(self.call(delete, "POST", {"name": "一班"}, csrf=admin["csrf"])["status"], 200)
+
     def test_student_class_migration_preserves_assigned_and_unassigned_students(self):
         with server.connect() as db:
+            db.execute("DROP TABLE students")
+            db.execute("CREATE TABLE students (id INTEGER PRIMARY KEY, name TEXT NOT NULL, class_name TEXT NOT NULL)")
             db.executemany("INSERT INTO students(name,class_name) VALUES(?,?)", [("王五", "三班"), ("李四", ""), ("赵六", "三班")])
         server.initialize()
         self.login()
@@ -176,6 +189,35 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(roster["classes"], ["三班"])
         self.assertEqual([(student["name"], student["className"]) for student in roster["students"]],
                          [("王五", "三班"), ("李四", ""), ("赵六", "三班")])
+
+    def test_both_roles_can_delete_students_without_losing_attendance(self):
+        username = "18000000001"
+        (self.root / "runtime" / "admin-accounts.json").write_text(json.dumps({username: self.encoded}))
+        admin = {"csrf": self.login()["csrf"]}
+        self.assertEqual(self.call("/api/users/role", "POST", {"username": username, "role": "teacher"}, **admin)["status"], 200)
+        signed_in = self.call("/api/session", "POST", {"username": username, "password": self.password})
+        teacher = {"cookie": signed_in["headers"]["Set-Cookie"].split(";")[0], "csrf": json.loads(signed_in["body"])["csrf"]}
+        self.assertEqual(self.call("/api/students/classes", "POST", {"name": "一班"}, **teacher)["status"], 200)
+        for actor, name in ((admin, "张三"), (teacher, "李四")):
+            with self.subTest(name=name):
+                saved = self.call("/api/students", "POST", {"name": name, "className": "一班"}, **actor)
+                student = json.loads(saved["body"])
+                entry = {"date": "2026-12-03", "studentId": student["id"], "status": "present"}
+                self.assertEqual(self.call("/api/attendance", "POST", entry, **actor)["status"], 200)
+                payload = {"id": student["id"]}
+                self.assertEqual(self.call("/api/students/delete", "POST", payload)["status"], 403)
+                for _ in range(2):
+                    self.assertEqual(self.call("/api/students/delete", "POST", payload, **actor)["status"], 200)
+                self.assertEqual(json.loads(self.call("/api/students", **actor)["body"])["students"], [])
+                self.assertEqual(json.loads(self.call("/api/attendance", query="date=2026-12-04", **actor)["body"])["students"], [])
+                self.assertEqual(self.call("/api/attendance", "POST", {**entry, "date": "2026-12-04"}, **actor)["status"], 404)
+
+        self.assertEqual(self.call("/api/students/classes/delete", "POST", {"name": "一班"}, **teacher)["status"], 200)
+        server.initialize()
+        self.assertEqual(json.loads(self.call("/api/students", **teacher)["body"])["classes"], [])
+        past = json.loads(self.call("/api/attendance", query="date=2026-12-03", **teacher)["body"])["students"]
+        self.assertEqual([(row["name"], row["className"], row["status"], row["deleted"]) for row in past],
+                         [("张三", "一班", "present", True), ("李四", "一班", "present", True)])
 
     def test_student_csv_import_is_atomic_and_safe_to_retry(self):
         admin = self.login()
@@ -707,6 +749,17 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call("/static/../../server.py")["status"], 404)
         self.assertEqual(self.call("/api/state")["status"], 401)
         self.assertNotIn(b"subscriptionUrl", self.call("/")["body"])
+
+    def test_html_style_nonce_is_unique_and_matches_csp(self):
+        (self.root / "web" / "index.html").write_text('<meta name="style-nonce" nonce="__ZML_STYLE_NONCE__">')
+        first = self.call("/students")
+        policy = first["headers"]["Content-Security-Policy"]
+        nonce = policy.split("style-src 'self' 'nonce-", 1)[1].split("'", 1)[0]
+        self.assertIn(f'nonce="{nonce}"'.encode(), first["body"])
+        self.assertNotIn("unsafe-inline", policy)
+        self.assertIn("script-src 'self';", policy)
+        self.assertNotIn(nonce, self.call("/students")["headers"]["Content-Security-Policy"])
+        self.assertIn("style-src 'self';", self.call("/healthz")["headers"]["Content-Security-Policy"])
 
     def test_malformed_body_and_password_hash_validation(self):
         self.assertEqual(self.call("/api/session", "POST", raw=b"not-json")["status"], 400)

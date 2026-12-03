@@ -12,6 +12,7 @@
     "@testing-library/react": "^13.4.0",
     "@testing-library/user-event": "^13.5.0",
     "ahooks": "^3.7.10",
+    "antd": "6.7.2",
     "antd-mobile": "^5.35.0",
     "babel-jest": "^27.4.2",
     "babel-loader": "^8.2.3",
@@ -133,6 +134,7 @@
     ],
     "modulePaths": [],
     "moduleNameMapper": {
+      "^@rc-component/(pagination|picker)/(locale|generate)/(.+)$": "<rootDir>/node_modules/@rc-component/$1/lib/$2/$3.js",
       "^react-native$": "react-native-web",
       "^.+\\.module\\.(css|sass|scss)$": "identity-obj-proxy"
     },

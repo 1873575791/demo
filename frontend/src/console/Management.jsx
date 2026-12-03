@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { request } from "./api";
+import { useAppMessage } from "./MessageProvider";
 
 const secondary = "ui-button ui-button-secondary";
 const roles = { admin: "管理员", teacher: "教师" };
@@ -12,6 +13,7 @@ const attendanceOptions = [
 ];
 
 export function useCollection(path, key, onSessionExpired) {
+  const message = useAppMessage();
   const [result, setResult] = useState(null);
   const [attempt, setAttempt] = useState(0);
 
@@ -25,15 +27,18 @@ export function useCollection(path, key, onSessionExpired) {
       .catch((error) => {
         if (controller.signal.aborted) return;
         if (error.status === 401) onSessionExpired();
-        else setResult({ path, attempt, error: error.message });
+        else {
+          setResult({ path, attempt, failed: true });
+          message.error(error.message);
+        }
       });
     return () => controller.abort();
-  }, [path, key, attempt, onSessionExpired]);
+  }, [path, key, attempt, message, onSessionExpired]);
 
   const current = result?.path === path && result.attempt === attempt ? result : null;
   return {
     items: current?.items,
-    error: current?.error,
+    failed: current?.failed,
     retry: () => setAttempt((value) => value + 1),
     updateItems: (update) => setResult((previous) => (
       previous?.path === path && previous.attempt === attempt && previous.items
@@ -42,20 +47,11 @@ export function useCollection(path, key, onSessionExpired) {
   };
 }
 
-export function Notice({ notice }) {
-  return notice && (
-    <p className={`ui-notice${notice.error ? " ui-notice-error" : ""}`} role={notice.error ? "alert" : "status"}>
-      {notice.text}
-    </p>
-  );
-}
-
 export function CollectionState({ collection, empty, children }) {
-  if (collection.error) {
+  if (collection.failed) {
     return (
       <div className="ui-state">
-        <p role="alert">{collection.error}</p>
-        <button type="button" className={`${secondary} mt-4`} onClick={collection.retry}>重新加载</button>
+        <button type="button" className={secondary} onClick={collection.retry}>重新加载</button>
       </div>
     );
   }
@@ -94,22 +90,21 @@ function RoleRow({ user, own, pending, onSave }) {
 }
 
 export function UserManagement({ profile, onRoleChange, onSessionExpired }) {
+  const message = useAppMessage();
   const users = useCollection("/api/users", "users", onSessionExpired);
   const [pending, setPending] = useState(null);
-  const [notice, setNotice] = useState(null);
 
   async function saveRole(username, role) {
     if (pending) return;
-    setNotice(null);
     setPending(username);
     try {
       const updated = await request("/api/users/role", { data: { username, role }, csrf: profile.csrf });
       users.updateItems((items) => items.map((user) => user.username === updated.username ? updated : user));
       onRoleChange(updated);
-      setNotice({ text: `已将 ${updated.username} 的角色更新为${roles[updated.role]}。` });
+      message.success(`已将 ${updated.username} 的角色更新为${roles[updated.role]}。`);
     } catch (error) {
       if (error.status === 401) onSessionExpired();
-      else setNotice({ text: error.message, error: true });
+      else message.error(error.message);
     } finally {
       setPending(null);
     }
@@ -118,7 +113,6 @@ export function UserManagement({ profile, onRoleChange, onSessionExpired }) {
   return (
     <section aria-labelledby="users-heading">
       <h1 className="ui-title ui-page-heading" id="users-heading">用户管理</h1>
-      <Notice notice={notice} />
       <div className="ui-panel management-table-wrap">
         <CollectionState collection={users} empty="暂无账号。">
           <table className="management-table" aria-labelledby="users-heading">
@@ -147,22 +141,21 @@ function today() {
 }
 
 export function Attendance({ csrf, onSessionExpired }) {
+  const message = useAppMessage();
   const [day, setDay] = useState(today);
   const [pending, setPending] = useState(null);
-  const [notice, setNotice] = useState(null);
   const roster = useCollection(day ? `/api/attendance?date=${encodeURIComponent(day)}` : null, "students", onSessionExpired);
 
   async function mark(student, status) {
     if (pending || status === student.status) return;
     setPending(student.id);
-    setNotice(null);
     try {
       const updated = await request("/api/attendance", { data: { date: day, studentId: student.id, status }, csrf });
       roster.updateItems((items) => items.map((item) => item.id === updated.studentId ? { ...item, status: updated.status } : item));
-      setNotice({ text: `${student.name}的点名记录已保存。` });
+      message.success(`${student.name}的点名记录已保存。`);
     } catch (error) {
       if (error.status === 401) onSessionExpired();
-      else setNotice({ text: error.message, error: true });
+      else message.error(error.message);
     } finally {
       setPending(null);
     }
@@ -177,11 +170,9 @@ export function Attendance({ csrf, onSessionExpired }) {
           <input className="ui-input" type="date" min="0001-01-01" max="9999-12-31" value={day} disabled={Boolean(pending)} onChange={(event) => {
             setDay(event.target.value);
             roster.retry();
-            setNotice(null);
           }} />
         </label>
       </div>
-      <Notice notice={notice} />
       <div className="ui-panel management-table-wrap">
         {day ? (
           <CollectionState collection={roster} empty={<>暂无学生。<Link className="site-return ml-2" to="/students">去添加学生</Link></>}>
@@ -190,13 +181,17 @@ export function Attendance({ csrf, onSessionExpired }) {
               <tbody>
                 {roster.items?.map((student) => (
                   <tr key={student.id}>
-                    <th scope="row">{student.name}</th><td>{student.className || "—"}</td>
+                    <th scope="row">
+                      {student.name}
+                      {student.deleted && <span className="ml-3 text-xs font-normal text-slate-600">已删除</span>}
+                    </th>
+                    <td>{student.className || "—"}</td>
                     <td>
                       <select
                         className="ui-input"
                         aria-label={`${student.name} 的出勤状态`}
                         value={student.status ?? ""}
-                        disabled={Boolean(pending)}
+                        disabled={Boolean(pending) || student.deleted}
                         onChange={(event) => mark(student, event.target.value || null)}
                       >
                         {attendanceOptions.map(({ value, label }) => <option key={label} value={value ?? ""}>{label}</option>)}
