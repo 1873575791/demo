@@ -1009,7 +1009,7 @@ def static_file(path, start):
         return None
     root = Path(web_root).resolve()
     route = path.rstrip("/").lower() or "/"
-    if route in ("/", "/login", "/subscription", "/markdown", "/chat", "/users", "/students", "/attendance",
+    if route in ("/", "/login", "/subscription", "/markdown", "/chat", "/users", "/students", "/picker", "/attendance",
                  "/imagelist", "/text3d", "/regular", "/examples") or route.startswith("/examples/"):
         file = root / "index.html"
     elif path.startswith("/static/") or path in ("/favicon.ico", "/manifest.json", "/robots.txt", "/logo192.png", "/logo512.png"):

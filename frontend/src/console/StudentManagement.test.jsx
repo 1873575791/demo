@@ -198,7 +198,7 @@ test("requires confirmation before deleting a class and displays its students as
   const remove = await screen.findByRole("button", { name: "删除班级" });
   fireEvent.click(remove);
   let dialog = within(screen.getByRole("dialog", { name: "删除班级" }));
-  expect(dialog.getByText(/已有点名记录会保留/)).toBeInTheDocument();
+  expect(dialog.getByText(/已有课堂抽人记录会保留/)).toBeInTheDocument();
   fireEvent.click(dialog.getByRole("button", { name: "取消" }));
   expect(global.fetch).not.toHaveBeenCalledWith(
     "/api/students/classes/delete",
@@ -234,7 +234,7 @@ test("deletes only the selected student after confirmation from the unassigned r
   const remove = await screen.findByRole("button", { name: "删除 张三" });
   fireEvent.click(remove);
   let dialog = within(screen.getByRole("dialog", { name: "删除学生" }));
-  expect(dialog.getByText(/已有点名记录会保留/)).toBeInTheDocument();
+  expect(dialog.getByText(/已有课堂抽人记录会保留/)).toBeInTheDocument();
   fireEvent.click(dialog.getByRole("button", { name: "取消" }));
   expect(global.fetch).not.toHaveBeenCalledWith(
     "/api/students/delete",

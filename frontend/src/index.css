@@ -681,6 +681,571 @@ button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):is(
   }
 }
 
+/* Classroom picker: a lottery stage in deep indigo with gold accents. */
+.picker-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
+}
+
+.picker-sub {
+  margin-top: 0.45rem;
+  color: var(--ui-muted);
+  font-size: 0.9rem;
+}
+
+.picker-sound {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.picker-sound-dot {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: #16a34a;
+  box-shadow: 0 0 0 3px #16a34a26;
+}
+
+.picker-sound-dot-off {
+  background: #94a3b8;
+  box-shadow: 0 0 0 3px #94a3b826;
+}
+
+.picker-empty {
+  padding: clamp(2rem, 6vw, 4rem) 1rem;
+}
+
+.picker-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 1.25rem;
+}
+
+.picker-stage {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  padding: clamp(1.1rem, 3vw, 1.75rem);
+  border: 1px solid #2c4180;
+  border-radius: var(--ui-radius);
+  background:
+    radial-gradient(ellipse at 82% -12%, #3d5cc055, transparent 55%),
+    radial-gradient(ellipse at 8% 110%, #7048e833, transparent 52%),
+    linear-gradient(128deg, #101b3b, #1a2c5e 58%, #233a7c);
+  color: #f4f7ff;
+  box-shadow: 0 22px 48px -30px #101b3bd9;
+}
+
+.picker-stage::before {
+  content: "";
+  position: absolute;
+  inset: -9rem -7rem auto auto;
+  width: 17rem;
+  aspect-ratio: 1;
+  z-index: -1;
+  pointer-events: none;
+  border: 1px solid #f5b83d2e;
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 2rem #f5b83d0f,
+    0 0 0 4rem #f5b83d0a;
+}
+
+.picker-confetti {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.picker-stage-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.25rem;
+}
+
+.picker-class-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  color: #c9d6f6;
+  font-size: 0.875rem;
+}
+
+.picker-class-select {
+  min-width: 11rem;
+}
+
+/* antd v6 paints the Select root via CSS variables; the scoped ConfigProvider
+   in ClassroomPicker supplies the night palette, here we only tune affordances. */
+.picker-stage .ant-select .ant-select-suffix {
+  color: #c9d6f6;
+}
+
+.picker-stage .ant-select:hover .ant-select-suffix {
+  color: #f4f7ff;
+}
+
+.picker-stage .ant-select.ant-select-disabled {
+  background: #1a2750;
+}
+
+/* The class popup portals outside the stage, so it carries its own night palette. */
+.picker-class-dropdown.ant-select-dropdown {
+  padding: 0.35rem;
+  border: 1px solid #3b5192;
+  background: linear-gradient(160deg, #16244e, #101b3b);
+  box-shadow: 0 18px 44px -18px #050a1ed9;
+}
+
+.picker-class-dropdown.ant-select-dropdown .ant-select-item {
+  border-radius: 10px;
+  color: #dbe6ff;
+}
+
+.picker-class-dropdown.ant-select-dropdown
+  .ant-select-item-option-active:not(.ant-select-item-option-disabled) {
+  background: #24386f;
+}
+
+.picker-class-dropdown.ant-select-dropdown
+  .ant-select-item-option-selected:not(.ant-select-item-option-disabled) {
+  background: #f5b83d24;
+  color: #ffd97a;
+  font-weight: 650;
+}
+
+.picker-class-dropdown.ant-select-dropdown
+  .ant-select-item-option-selected:not(.ant-select-item-option-disabled)
+  .ant-select-item-option-state {
+  color: #f5b83d;
+}
+
+.picker-class-dropdown .ant-select-dropdown-list-holder {
+  scrollbar-width: thin;
+  scrollbar-color: #40599f transparent;
+}
+
+.picker-class-dropdown .ant-select-dropdown-list-holder::-webkit-scrollbar {
+  width: 8px;
+}
+
+.picker-class-dropdown
+  .ant-select-dropdown-list-holder::-webkit-scrollbar-thumb {
+  border-radius: 4px;
+  background: #40599f;
+}
+
+.picker-class-dropdown
+  .ant-select-dropdown-list-holder::-webkit-scrollbar-thumb:hover {
+  background: #5a76c4;
+}
+
+.picker-class-dropdown .ant-empty-description {
+  color: #8fa2d4;
+}
+
+.picker-pool-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: #c9d6f6;
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.picker-pool-meter strong {
+  color: #f5b83d;
+  font-size: 1.05rem;
+}
+
+.picker-meter {
+  display: inline-block;
+  width: 6.5rem;
+  height: 0.4rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #ffffff1f;
+}
+
+.picker-meter > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #f5b83d, #ffd97a);
+  transition: width 0.45s ease;
+}
+
+.picker-reel {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 11.5rem;
+  margin-block: clamp(1rem, 2.6vw, 1.5rem);
+  padding: 1.25rem;
+  border: 1px solid #3b5192;
+  border-radius: 16px;
+  background:
+    radial-gradient(ellipse at 50% 0%, #2c438455, transparent 70%), #0b1330;
+  box-shadow: inset 0 2px 14px #050a1ecc;
+  text-align: center;
+}
+
+.picker-reel-spinning {
+  border-color: #f5b83d80;
+  box-shadow:
+    inset 0 2px 14px #050a1ecc,
+    0 0 24px #f5b83d2b;
+}
+
+.picker-reel-name {
+  color: #ffd97a;
+  font-size: clamp(2rem, 5vw, 3rem);
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-shadow: 0 0 22px #f5b83d66;
+}
+
+.picker-reel-idle {
+  color: #8fa2d4;
+  font-size: 0.95rem;
+}
+
+.picker-winners {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.9rem 1.4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.picker-winner {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  animation: picker-pop 0.5s cubic-bezier(0.2, 1.4, 0.4, 1) both;
+}
+
+.picker-winner:nth-child(2) {
+  animation-delay: 0.08s;
+}
+
+.picker-winner:nth-child(3) {
+  animation-delay: 0.16s;
+}
+
+.picker-winner:nth-child(4) {
+  animation-delay: 0.24s;
+}
+
+.picker-winner:nth-child(5) {
+  animation-delay: 0.32s;
+}
+
+.picker-medal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.6rem;
+  height: 2.6rem;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: linear-gradient(140deg, #ffd97a, #f5b83d 55%, #d99a1b);
+  color: #4a3208;
+  font-weight: 800;
+  box-shadow:
+    0 0 0 3px #f5b83d33,
+    0 6px 16px -6px #f5b83d99;
+}
+
+.picker-winner-name {
+  color: #fff;
+  font-size: clamp(1.5rem, 3.4vw, 2.1rem);
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  overflow-wrap: anywhere;
+}
+
+@keyframes picker-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.6) translateY(0.6rem);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.picker-hint {
+  margin-bottom: 0.9rem;
+  color: #ffd97a;
+  font-size: 0.875rem;
+  text-align: center;
+}
+
+.picker-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.85rem 1.25rem;
+}
+
+.picker-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  color: #c9d6f6;
+  font-size: 0.875rem;
+}
+
+.picker-stage .ant-input-number {
+  width: 5.25rem;
+  border-color: #40599f;
+  background: #ffffff14;
+}
+
+.picker-stage .ant-input-number .ant-input-number-input {
+  color: #f4f7ff;
+}
+
+.picker-stage .ant-input-number:hover,
+.picker-stage .ant-input-number-focused {
+  border-color: #f5b83d;
+}
+
+.picker-stage .ant-input-number-handler-wrap {
+  background: #1a2c5e;
+}
+
+.picker-stage .ant-input-number-handler {
+  border-color: #40599f;
+}
+
+.picker-stage .ant-input-number-handler-up-inner,
+.picker-stage .ant-input-number-handler-down-inner {
+  color: #c9d6f6;
+}
+
+/* antd v6 prefixes component rules with a hash class, so outrank it by one. */
+.picker-stage .picker-controls .ant-switch.ant-switch-checked {
+  background: #f5b83d;
+}
+
+.picker-stage
+  .picker-controls
+  .ant-switch.ant-switch-checked:not(.ant-switch-disabled):hover {
+  background: #ffc65a;
+}
+
+/* The stock off-track is translucent black and vanishes on the night stage. */
+.picker-stage .picker-controls .ant-switch:not(.ant-switch-checked) {
+  background: #40599f;
+  box-shadow: inset 0 1px 4px #050a1e66;
+}
+
+.picker-stage
+  .picker-controls
+  .ant-switch:not(.ant-switch-checked):not(.ant-switch-disabled):hover {
+  background: #5a76c4;
+}
+
+.picker-stage .picker-controls .ant-switch-disabled:not(.ant-switch-checked) {
+  background: #33477f;
+}
+
+.picker-draw.ant-btn-primary {
+  min-width: 9.5rem;
+  border: none;
+  background: linear-gradient(135deg, #ffd97a, #f5b83d 60%, #eda921);
+  color: #4a3208;
+  font-weight: 750;
+  box-shadow: 0 10px 24px -12px #f5b83dcc;
+}
+
+.picker-draw.ant-btn-primary:hover:not(:disabled) {
+  background: linear-gradient(135deg, #ffe29a, #ffc65a 60%, #f5b83d);
+  color: #3c2905;
+}
+
+.picker-draw.ant-btn-primary:disabled {
+  background: #ffffff24;
+  color: #8fa2d4;
+  box-shadow: none;
+}
+
+.picker-reset.ant-btn {
+  border-color: #40599f;
+  background: transparent;
+  color: #c9d6f6;
+}
+
+.picker-reset.ant-btn:hover:not(:disabled) {
+  border-color: #f5b83d;
+  color: #ffd97a;
+}
+
+.picker-reset.ant-btn:disabled {
+  border-color: #33477f;
+  color: #6d7fb0;
+}
+
+.picker-side {
+  display: grid;
+  gap: 1.25rem;
+}
+
+.picker-panel {
+  padding: 1.1rem 1.25rem 1.25rem;
+}
+
+.picker-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.picker-pool-count {
+  color: var(--ui-muted);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.picker-history {
+  max-height: 15rem;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  scrollbar-width: thin;
+  scrollbar-color: #c7d3f2 transparent;
+}
+
+.picker-history::-webkit-scrollbar {
+  width: 8px;
+}
+
+.picker-history::-webkit-scrollbar-thumb {
+  border-radius: 4px;
+  background: #c7d3f2;
+}
+
+.picker-history::-webkit-scrollbar-thumb:hover {
+  background: #a9bce8;
+}
+
+.picker-history li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  padding-block: 0.5rem;
+  font-size: 0.875rem;
+}
+
+.picker-history li + li {
+  border-top: 1px dashed var(--ui-line);
+}
+
+.picker-history time {
+  flex-shrink: 0;
+  color: var(--ui-muted);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.picker-history-class {
+  flex-shrink: 0;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  background: var(--ui-tint);
+  color: var(--ui-accent);
+  font-size: 0.75rem;
+}
+
+.picker-history-names {
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.picker-side-empty {
+  color: var(--ui-muted);
+  font-size: 0.875rem;
+}
+
+.picker-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  max-height: 13rem;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  scrollbar-width: thin;
+  scrollbar-color: #c7d3f2 transparent;
+}
+
+.picker-chips::-webkit-scrollbar {
+  width: 8px;
+}
+
+.picker-chips::-webkit-scrollbar-thumb {
+  border-radius: 4px;
+  background: #c7d3f2;
+}
+
+.picker-chips::-webkit-scrollbar-thumb:hover {
+  background: #a9bce8;
+}
+
+.picker-chip {
+  padding: 0.3rem 0.8rem;
+  border: 1px solid var(--ui-line);
+  border-radius: 999px;
+  background: #f8faff;
+  font-size: 0.8125rem;
+}
+
+.picker-chip-drawn {
+  border-color: #e4e9f4;
+  background: transparent;
+  color: #9aa7c2;
+  text-decoration: line-through;
+}
+
+@media (max-width: 60rem) {
+  .picker-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .picker-reel {
+    min-height: 9rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .picker-winner {
+    animation: none;
+  }
+
+  .picker-meter > span {
+    transition: none;
+  }
+}
+
 .login-layout {
   display: grid;
   grid-template-columns: 1fr 1fr;

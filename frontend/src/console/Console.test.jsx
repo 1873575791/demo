@@ -119,16 +119,14 @@ test.each([
     );
     expect(
       navigation.getAllByRole("link").map((link) => link.textContent),
-    ).toEqual(["点名", "学生管理"]);
+    ).toEqual(["课堂抽人", "学生管理"]);
     expect(
       navigation.getByRole("button", { name: "教师账号菜单" }),
     ).toBeInTheDocument();
     expect(
       global.fetch.mock.calls
         .map(([url]) => url)
-        .every(
-          (url) => url === "/api/user" || url.startsWith("/api/attendance?"),
-        ),
+        .every((url) => url === "/api/user" || url === "/api/students"),
     ).toBe(true);
   },
 );
@@ -211,39 +209,10 @@ test("updates an open administration page when the account becomes a teacher", a
   role = "teacher";
   fireEvent.focus(window);
   await screen.findByText("暂无学生。");
-  expect(screen.getByRole("heading", { name: "点名" })).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "课堂抽人" })).toBeInTheDocument();
   expect(
     screen.queryByRole("link", { name: "用户管理" }),
   ).not.toBeInTheDocument();
-});
-
-test("records attendance from the student roster", async () => {
-  const student = { id: 1, name: "张三", className: "一班", status: null };
-  global.fetch = jest.fn(async (url, { method }) => ({
-    ok: true,
-    json: async () =>
-      url === "/api/user"
-        ? { ...profile, role: "teacher" }
-        : method === "POST"
-          ? { studentId: student.id, status: "present" }
-          : { students: [student] },
-  }));
-  open("/attendance");
-  const status = await screen.findByLabelText("张三 的出勤状态");
-  const selectedDate = screen.getByLabelText("点名日期").value;
-  fireEvent.change(status, { target: { value: "present" } });
-  await waitFor(() => expect(status).toHaveValue("present"));
-  expect(global.fetch).toHaveBeenCalledWith(
-    "/api/attendance",
-    expect.objectContaining({
-      method: "POST",
-      body: JSON.stringify({
-        date: selectedDate,
-        studentId: student.id,
-        status: "present",
-      }),
-    }),
-  );
 });
 
 test("protects direct Markdown entry and returns there after login", async () => {

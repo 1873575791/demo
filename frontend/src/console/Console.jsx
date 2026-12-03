@@ -1,15 +1,31 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
-import { NavLink, Outlet, useLocation, useNavigate, useOutletContext } from "react-router-dom";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
+import {
+  NavLink,
+  Navigate,
+  Outlet,
+  useLocation,
+  useNavigate,
+  useOutletContext,
+} from "react-router-dom";
 import Brand from "../Brand";
 import { request } from "./api";
 import { avatarTypes, prepareAvatar, uploadAvatarToOss } from "./avatar";
 import AdminChat from "./AdminChat";
-import { Attendance, UserManagement } from "./Management";
+import { UserManagement } from "./Management";
 import { useAppMessage, useDialogMessage } from "./MessageProvider";
 import SubscriptionUsage from "./SubscriptionUsage";
 
 const MarkdownViewer = lazy(() => import("./MarkdownViewer"));
 const StudentManagement = lazy(() => import("./StudentManagement"));
+const ClassroomPicker = lazy(() => import("./ClassroomPicker"));
 
 const date = new Intl.DateTimeFormat("zh-CN", {
   dateStyle: "medium",
@@ -21,8 +37,13 @@ const primary = "ui-button ui-button-primary";
 const secondary = "ui-button ui-button-secondary";
 const adminTabs = [
   { to: "/subscription", label: "订阅管理", page: Dashboard },
-  { to: "/attendance", label: "点名", page: Attendance, teacher: true },
-  { to: "/students", label: "学生管理", page: StudentManagement, teacher: true },
+  { to: "/picker", label: "课堂抽人", page: ClassroomPicker, teacher: true },
+  {
+    to: "/students",
+    label: "学生管理",
+    page: StudentManagement,
+    teacher: true,
+  },
   { to: "/users", label: "用户管理", page: UserManagement },
   { to: "/markdown", label: "Markdown 预览", page: MarkdownPage },
   { to: "/chat", label: "聊天室", page: AdminChat },
@@ -30,25 +51,45 @@ const adminTabs = [
 ];
 const teachingTabs = adminTabs.filter(({ teacher }) => teacher);
 export const legacyExamplePaths = ["imageList", "text3D", "regular"];
-const legacyExamples = legacyExamplePaths.map((path) => `/${path.toLowerCase()}`);
+const legacyExamples = legacyExamplePaths.map(
+  (path) => `/${path.toLowerCase()}`,
+);
 
 function ConsolePage({ page: Page }) {
   const session = useOutletContext();
   return (
-    <Suspense fallback={<p role="status" className="ui-panel ui-state">正在加载页面…</p>}>
+    <Suspense
+      fallback={
+        <p role="status" className="ui-panel ui-state">
+          正在加载页面…
+        </p>
+      }
+    >
       <Page {...session} />
     </Suspense>
   );
 }
 
-export const consolePageRoutes = adminTabs.filter(({ page }) => page).map(({ to, page }) => ({
-  path: to.slice(1),
-  element: <ConsolePage page={page} />,
-}));
+export const consolePageRoutes = [
+  ...adminTabs
+    .filter(({ page }) => page)
+    .map(({ to, page }) => ({
+      path: to.slice(1),
+      element: <ConsolePage page={page} />,
+    })),
+  // Legacy bookmarks from the attendance page land on the picker.
+  { path: "attendance", element: <Navigate to="/picker" replace /> },
+];
 
 function MarkdownPage() {
   return (
-    <Suspense fallback={<p role="status" className="ui-panel ui-state">正在载入 Markdown 预览…</p>}>
+    <Suspense
+      fallback={
+        <p role="status" className="ui-panel ui-state">
+          正在载入 Markdown 预览…
+        </p>
+      }
+    >
       <MarkdownViewer />
     </Suspense>
   );
@@ -59,9 +100,13 @@ function normalizePath(path) {
 }
 
 function canAccess(path, tabs) {
-  return tabs.some(({ to }) => to === path || (
-    to === "/examples" && (path.startsWith("/examples/") || legacyExamples.includes(path))
-  ));
+  return tabs.some(
+    ({ to }) =>
+      to === path ||
+      (to === "/picker" && path === "/attendance") ||
+      (to === "/examples" &&
+        (path.startsWith("/examples/") || legacyExamples.includes(path))),
+  );
 }
 
 export function Login({ onLogin }) {
@@ -239,7 +284,11 @@ function Dashboard({ csrf, onSessionExpired, pending, setPending }) {
     );
   }
   if (!subscription) {
-    return <p role="status" className="ui-panel ui-state">正在加载订阅…</p>;
+    return (
+      <p role="status" className="ui-panel ui-state">
+        正在加载订阅…
+      </p>
+    );
   }
   return (
     <div className="dashboard">
@@ -402,7 +451,12 @@ function Avatar({ url }) {
   const [failedUrl, setFailedUrl] = useState(null);
 
   return url && url !== failedUrl ? (
-    <img className="site-avatar site-avatar-image" src={url} alt="" onError={() => setFailedUrl(url)} />
+    <img
+      className="site-avatar site-avatar-image"
+      src={url}
+      alt=""
+      onError={() => setFailedUrl(url)}
+    />
   ) : (
     <span className="site-avatar" aria-hidden="true" />
   );
@@ -476,9 +530,7 @@ function AccountMenu({ profile, pending, onChangeAvatar, onLogout }) {
           <Avatar url={profile.avatarUrl} />
           <div>
             <p className="site-account-name">{roleName}</p>
-            {maskedPhone && (
-              <p className="site-admin-phone">{maskedPhone}</p>
-            )}
+            {maskedPhone && <p className="site-admin-phone">{maskedPhone}</p>}
           </div>
           <input
             ref={fileInput}
@@ -522,7 +574,10 @@ export default function Console() {
   const allowed = profile && canAccess(path, tabs);
   const onSessionExpired = useCallback(() => {
     setProfile(null);
-    message.error({ content: "登录已过期，请重新登录。", key: "session-expired" });
+    message.error({
+      content: "登录已过期，请重新登录。",
+      key: "session-expired",
+    });
   }, [message]);
 
   useEffect(() => {
@@ -552,7 +607,8 @@ export default function Console() {
       controller = next;
       request("/api/user", { signal: next.signal })
         .then((value) => {
-          if (!next.signal.aborted) setProfile((current) => current?.csrf === csrf ? value : current);
+          if (!next.signal.aborted)
+            setProfile((current) => (current?.csrf === csrf ? value : current));
         })
         .catch((error) => {
           if (!next.signal.aborted && error.status === 401) onSessionExpired();
@@ -573,12 +629,30 @@ export default function Console() {
       navigate("/login", { replace: true, state: { from: location.pathname } });
     } else if (profile && !allowed) {
       const destination = path === "/login" ? location.state?.from : undefined;
-      navigate(typeof destination === "string" && canAccess(normalizePath(destination), tabs) ? destination : tabs[0].to, { replace: true });
+      navigate(
+        typeof destination === "string" &&
+          canAccess(normalizePath(destination), tabs)
+          ? destination
+          : tabs[0].to,
+        { replace: true },
+      );
     }
-  }, [allowed, profile, path, tabs, location.pathname, location.state, navigate]);
+  }, [
+    allowed,
+    profile,
+    path,
+    tabs,
+    location.pathname,
+    location.state,
+    navigate,
+  ]);
 
   function changeOwnRole(user) {
-    setProfile((current) => current?.username === user.username ? { ...current, role: user.role } : current);
+    setProfile((current) =>
+      current?.username === user.username
+        ? { ...current, role: user.role }
+        : current,
+    );
   }
 
   async function changeAvatar(file) {
@@ -586,10 +660,19 @@ export default function Console() {
     setPending("avatar");
     try {
       const { avatarUpload, csrf } = profile;
-      const updated = avatarUpload === "oss"
-        ? await uploadAvatarToOss(await prepareAvatar(file, { oss: true }), csrf)
-        : await request("/api/user/avatar", { file: await prepareAvatar(file), csrf });
-      setProfile((current) => (current?.csrf === profile.csrf ? updated : current));
+      const updated =
+        avatarUpload === "oss"
+          ? await uploadAvatarToOss(
+              await prepareAvatar(file, { oss: true }),
+              csrf,
+            )
+          : await request("/api/user/avatar", {
+              file: await prepareAvatar(file),
+              csrf,
+            });
+      setProfile((current) =>
+        current?.csrf === profile.csrf ? updated : current,
+      );
     } catch (error) {
       if (error.status === 401) onSessionExpired();
       throw error;
@@ -624,11 +707,7 @@ export default function Console() {
             <nav aria-label="平台导航" className="site-navigation">
               <div className="site-tabs">
                 {tabs.map((item) => (
-                  <NavLink
-                    key={item.to}
-                    to={item.to}
-                    className="site-tab"
-                  >
+                  <NavLink key={item.to} to={item.to} className="site-tab">
                     {item.label}
                   </NavLink>
                 ))}
@@ -664,7 +743,16 @@ export default function Console() {
         ) : profile === null ? (
           <Login onLogin={setProfile} />
         ) : allowed ? (
-          <Outlet context={{ profile, csrf, onSessionExpired, pending, setPending, onRoleChange: changeOwnRole }} />
+          <Outlet
+            context={{
+              profile,
+              csrf,
+              onSessionExpired,
+              pending,
+              setPending,
+              onRoleChange: changeOwnRole,
+            }}
+          />
         ) : null}
       </main>
       <footer className="ui-container site-footer">
