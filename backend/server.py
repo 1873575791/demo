@@ -2,24 +2,30 @@
 
 import asyncio
 import base64
-import ipaddress
+import csv
 import hashlib
 import hmac
 import http.client
+import io
+import ipaddress
 import json
 import mimetypes
 import os
+import posixpath
 import re
 import secrets
 import sqlite3
 import struct
 import subprocess
 import time
+import zipfile
+import zlib
 from contextlib import contextmanager, suppress
 from datetime import date, datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parent
 ADMIN_USERNAME = "18735755791"
@@ -27,9 +33,12 @@ ADMIN_ROLE = "admin"
 TEACHER_ROLE = "teacher"
 USER_ROLES = (ADMIN_ROLE, TEACHER_ROLE)
 ATTENDANCE_STATUSES = ("present", "absent", "leave")
+STUDENT_IMPORT_BYTES = 1024 * 1024
+STUDENT_IMPORT_ROWS = 1000
+XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 SHARED_API_PATHS = frozenset({
     "/api/user", "/api/user/avatar", "/api/user/avatar/upload", "/api/user/avatar/complete",
-    "/api/logout", "/api/students", "/api/attendance",
+    "/api/logout", "/api/students", "/api/students/classes", "/api/students/import", "/api/attendance",
 })
 COOKIE = "vpn_session"
 ITERATIONS = 600_000
@@ -261,6 +270,12 @@ def initialize():
             username TEXT PRIMARY KEY, role TEXT NOT NULL CHECK(role IN ('admin', 'teacher')))""")
         db.execute("""CREATE TABLE IF NOT EXISTS students (
             id INTEGER PRIMARY KEY, name TEXT NOT NULL, class_name TEXT NOT NULL)""")
+        db.execute("CREATE TABLE IF NOT EXISTS student_classes (name TEXT PRIMARY KEY NOT NULL)")
+        db.execute("""INSERT OR IGNORE INTO student_classes(name)
+                      SELECT DISTINCT class_name FROM students WHERE class_name <> ''""")
+        db.execute("""CREATE TABLE IF NOT EXISTS student_imports (
+            class_name TEXT NOT NULL, digest TEXT NOT NULL,
+            PRIMARY KEY (class_name, digest))""")
         db.execute("""CREATE TABLE IF NOT EXISTS attendance (
             day TEXT NOT NULL, student_id INTEGER NOT NULL REFERENCES students(id),
             status TEXT NOT NULL CHECK(status IN ('present', 'absent', 'leave')),
@@ -361,19 +376,155 @@ def valid_student_id(value):
     return type(value) is int and 0 < value < 2**53
 
 
+def roster_name(value):
+    return isinstance(value, str) and 1 <= len(value.strip()) <= 60 and "\0" not in value
+
+
+def save_student_class(db, start, payload):
+    name = payload.get("name")
+    if not roster_name(name):
+        return response(start, "400 Bad Request", {"error": "请输入班级名称，长度最多 60 个字符"})
+    name = name.strip()
+    if not db.execute("INSERT INTO student_classes(name) VALUES(?) ON CONFLICT DO NOTHING", (name,)).rowcount:
+        return response(start, "409 Conflict", {"error": "该班级已存在"})
+    return response(start, "200 OK", {"name": name})
+
+
+def student_class_exists(db, name):
+    return bool(db.execute("SELECT 1 FROM student_classes WHERE name=?", (name,)).fetchone())
+
+
 def save_student(db, start, payload):
     student_id = payload.get("id")
     name, class_name = payload.get("name"), payload.get("className")
-    if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 60 or
-            not isinstance(class_name, str) or len(class_name.strip()) > 60 or
-            (student_id is not None and not valid_student_id(student_id))):
-        return response(start, "400 Bad Request", {"error": "请输入有效的姓名和班级，长度最多 60 个字符"})
+    if not roster_name(name) or (student_id is not None and not valid_student_id(student_id)):
+        return response(start, "400 Bad Request", {"error": "请输入有效的学生姓名，长度最多 60 个字符"})
+    if not roster_name(class_name) or not student_class_exists(db, class_name.strip()):
+        return response(start, "400 Bad Request", {"error": "请先创建并选择班级"})
     name, class_name = name.strip(), class_name.strip()
     if student_id is None:
         student_id = db.execute("INSERT INTO students(name,class_name) VALUES(?,?)", (name, class_name)).lastrowid
     elif not db.execute("UPDATE students SET name=?,class_name=? WHERE id=?", (name, class_name, student_id)).rowcount:
         return response(start, "404 Not Found", {"error": "学生不存在"})
     return response(start, "200 OK", {"id": student_id, "name": name, "className": class_name})
+
+
+class StudentImportError(ValueError):
+    pass
+
+
+def xlsx_xml(archive, path):
+    info = archive.getinfo(path)
+    if info.file_size > 4 * STUDENT_IMPORT_BYTES or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError("unsupported spreadsheet XML entry")
+    contents = archive.read(info)
+    encoding = "utf-16" if contents.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    xml = contents.decode(encoding)
+    if "<!DOCTYPE" in xml or "\0" in xml:
+        raise ValueError("spreadsheet XML cannot use a document type")
+    return ElementTree.fromstring(xml)
+
+
+def workbook_target(link):
+    if link.get("TargetMode") == "External":
+        raise ValueError("worksheet must be in the workbook")
+    target = link.attrib["Target"]
+    return posixpath.normpath(target.lstrip("/") if target.startswith("/") else posixpath.join("xl", target))
+
+
+def xlsx_text(node):
+    return "".join(part.text or "" for part in node.findall("./{*}t") + node.findall("./{*}r/{*}t"))
+
+
+def xlsx_rows(contents):
+    with zipfile.ZipFile(io.BytesIO(contents)) as archive:
+        workbook = xlsx_xml(archive, "xl/workbook.xml")
+        relationships = xlsx_xml(archive, "xl/_rels/workbook.xml.rels")
+        links = {link.get("Id"): link for link in relationships}
+        sheet = workbook.find("./{*}sheets/{*}sheet")
+        if sheet is None:
+            raise ValueError("workbook has no worksheet")
+        sheet_id = next((value for key, value in sheet.attrib.items() if key.endswith("}id")), None)
+        worksheet = xlsx_xml(archive, workbook_target(links[sheet_id]))
+        string_link = next((link for link in relationships if link.get("Type", "").endswith("/sharedStrings")), None)
+        shared = []
+        if string_link is not None:
+            shared = [xlsx_text(item) for item in xlsx_xml(archive, workbook_target(string_link))]
+        for index, row in enumerate(worksheet.findall("./{*}sheetData/{*}row"), 1):
+            cells = {}
+            for position, cell in enumerate(row.findall("./{*}c")):
+                reference = cell.get("r", "")
+                column = re.sub(r"[0-9]+$", "", reference) if reference else position
+                value = cell.findtext("./{*}v", "")
+                if cell.get("t") == "s" and value:
+                    if not re.fullmatch(r"[0-9]{1,7}", value):
+                        raise ValueError("invalid shared string index")
+                    value = shared[int(value)]
+                elif cell.get("t") == "inlineStr":
+                    inline = cell.find("./{*}is")
+                    value = xlsx_text(inline) if inline is not None else ""
+                cells[column] = value
+            yield row.get("r", str(index)), cells
+
+
+def csv_rows(contents):
+    try:
+        decoded = contents.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        decoded = contents.decode("gb18030")
+    reader = csv.reader(io.StringIO(decoded, newline=""), strict=True)
+    for values in reader:
+        yield reader.line_num, dict(enumerate(values))
+
+
+def import_student_names(rows):
+    names = []
+    name_column = None
+    for number, cells in rows:
+        if not any(value.strip() for value in cells.values()):
+            continue
+        if name_column is None:
+            name_column = next((key for key, value in cells.items()
+                                if value.strip().casefold() in ("姓名", "学生姓名", "name")), None)
+            if name_column is None:
+                raise StudentImportError("请在表格首行添加「姓名」列")
+            continue
+        name = cells.get(name_column, "").strip()
+        if not roster_name(name):
+            raise StudentImportError(f"第 {number} 行姓名为空或无效，姓名最多 60 个字符")
+        names.append(name)
+        if len(names) > STUDENT_IMPORT_ROWS:
+            raise StudentImportError(f"每次最多导入 {STUDENT_IMPORT_ROWS} 名学生")
+    if not names:
+        raise StudentImportError("表格中没有可导入的学生")
+    return names
+
+
+def import_students(environ, db, start):
+    class_name = parse_qs(environ.get("QUERY_STRING", "")).get("className", [""])[0]
+    if not student_class_exists(db, class_name):
+        return response(start, "400 Bad Request", {"error": "请先创建并选择班级"})
+    content_type = environ.get("CONTENT_TYPE", "").split(";")[0]
+    if content_type not in ("text/csv", XLSX_CONTENT_TYPE):
+        return response(start, "415 Unsupported Media Type", {"error": "请选择 Excel（.xlsx）或 CSV 文件"})
+    length = int(environ.get("CONTENT_LENGTH") or "0")
+    if not 0 < length <= STUDENT_IMPORT_BYTES:
+        return response(start, "400 Bad Request", {"error": "请选择非空且不超过 1 MB 的表格文件"})
+    contents = environ["wsgi.input"].read(length)
+    rows = xlsx_rows(contents) if content_type == XLSX_CONTENT_TYPE else csv_rows(contents)
+    try:
+        names = import_student_names(rows)
+    except StudentImportError as error:
+        return response(start, "400 Bad Request", {"error": str(error)})
+    except (csv.Error, ElementTree.ParseError, zipfile.BadZipFile, zlib.error,
+            IndexError, KeyError, RuntimeError, ValueError):
+        return response(start, "400 Bad Request", {"error": "无法读取表格，请检查文件格式"})
+    file_digest = hashlib.sha256(contents).hexdigest()
+    inserted = db.execute("""INSERT INTO student_imports(class_name,digest) VALUES(?,?)
+                          ON CONFLICT DO NOTHING""", (class_name, file_digest)).rowcount
+    if inserted:
+        db.executemany("INSERT INTO students(name,class_name) VALUES(?,?)", ((name, class_name) for name in names))
+    return response(start, "200 OK", {"count": len(names), "alreadyImported": not inserted})
 
 
 def attendance_day(value):
@@ -1018,6 +1169,8 @@ def dispatch(environ, start):
         if path == "/api/user/avatar":
             return avatar_response(environ, start, db, auth)
         if method == "POST":
+            if path == "/api/students/import":
+                return import_students(environ, db, start)
             payload = body_json(environ)
             if path == "/api/chat/messages":
                 return send_chat_message(db, start, auth["username"], payload)
@@ -1025,6 +1178,8 @@ def dispatch(environ, start):
                 return update_user_role(db, start, auth, payload)
             if path == "/api/students":
                 return save_student(db, start, payload)
+            if path == "/api/students/classes":
+                return save_student_class(db, start, payload)
             if path == "/api/attendance":
                 return mark_attendance(db, start, payload)
             if path in ("/api/user/avatar/upload", "/api/user/avatar/complete"):
@@ -1039,7 +1194,9 @@ def dispatch(environ, start):
         if path == "/api/users" and method == "GET":
             return response(start, "200 OK", {"users": configured_users(db)})
         if path == "/api/students" and method == "GET":
-            return response(start, "200 OK", students(db))
+            return response(start, "200 OK", {
+                **students(db), "classes": [row["name"] for row in db.execute("SELECT name FROM student_classes ORDER BY rowid")],
+            })
         if path == "/api/attendance" and method == "GET":
             day = attendance_day(parse_qs(environ.get("QUERY_STRING", "")).get("date", [None])[0])
             return response(start, "200 OK", students(db, day))
