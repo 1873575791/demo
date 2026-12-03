@@ -16,13 +16,21 @@ import struct
 import subprocess
 import time
 from contextlib import contextmanager, suppress
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 ROOT = Path(__file__).resolve().parent
 ADMIN_USERNAME = "18735755791"
+ADMIN_ROLE = "admin"
+TEACHER_ROLE = "teacher"
+USER_ROLES = (ADMIN_ROLE, TEACHER_ROLE)
+ATTENDANCE_STATUSES = ("present", "absent", "leave")
+SHARED_API_PATHS = frozenset({
+    "/api/user", "/api/user/avatar", "/api/user/avatar/upload", "/api/user/avatar/complete",
+    "/api/logout", "/api/students", "/api/attendance",
+})
 COOKIE = "vpn_session"
 ITERATIONS = 600_000
 MAX_AVATAR_BYTES = 512 * 1024
@@ -249,6 +257,14 @@ def initialize():
             db.execute("ALTER TABLE sessions ADD COLUMN auth_hash TEXT")
         db.execute("CREATE TABLE IF NOT EXISTS login_attempts (ip_hash TEXT NOT NULL, requested INTEGER NOT NULL)")
         db.execute("CREATE INDEX IF NOT EXISTS login_attempts_time ON login_attempts(requested)")
+        db.execute("""CREATE TABLE IF NOT EXISTS user_roles (
+            username TEXT PRIMARY KEY, role TEXT NOT NULL CHECK(role IN ('admin', 'teacher')))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS students (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL, class_name TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS attendance (
+            day TEXT NOT NULL, student_id INTEGER NOT NULL REFERENCES students(id),
+            status TEXT NOT NULL CHECK(status IN ('present', 'absent', 'leave')),
+            PRIMARY KEY(day, student_id))""")
         db.execute("""CREATE TABLE IF NOT EXISTS admin_avatars (
             username TEXT PRIMARY KEY, image BLOB NOT NULL, version TEXT NOT NULL)""")
         db.execute("""CREATE TABLE IF NOT EXISTS admin_oss_avatars (
@@ -290,10 +306,12 @@ def body_json(environ):
     return value
 
 
+def user_role(db, username):
+    row = db.execute("SELECT role FROM user_roles WHERE username=?", (username,)).fetchone()
+    return row["role"] if row else ADMIN_ROLE
+
+
 def session(environ, db):
-    accounts = admin_accounts()
-    if not accounts:
-        return None
     try:
         cookies = SimpleCookie()
         cookies.load(environ.get("HTTP_COOKIE", ""))
@@ -303,10 +321,80 @@ def session(environ, db):
     row = db.execute("SELECT * FROM sessions WHERE hash=? AND expires>?",
                      (digest(token), int(time.time()))).fetchone()
     if row:
-        for username, encoded in accounts.items():
+        for username, encoded in admin_accounts().items():
             if hmac.compare_digest(row["auth_hash"] or "", credential_fingerprint(username, encoded)):
-                return {**dict(row), "username": username}
+                return {**dict(row), "username": username, "role": user_role(db, username)}
     return None
+
+
+def configured_users(db):
+    roles = {row["username"]: row["role"] for row in db.execute("SELECT username,role FROM user_roles")}
+    return [{"username": username, "role": roles.get(username, ADMIN_ROLE)}
+            for username in sorted(admin_accounts())]
+
+
+def update_user_role(db, start, auth, payload):
+    username, role = payload.get("username"), payload.get("role")
+    if not isinstance(username, str) or role not in USER_ROLES:
+        return response(start, "400 Bad Request", {"error": "请选择有效的账号和角色"})
+    db.execute("BEGIN IMMEDIATE")
+    users = {user["username"]: user["role"] for user in configured_users(db)}
+    if users.get(auth["username"]) != ADMIN_ROLE:
+        return response(start, "403 Forbidden", {"error": "此操作需要管理员权限"})
+    if username not in users:
+        return response(start, "404 Not Found", {"error": "账号不存在"})
+    if role == TEACHER_ROLE and users[username] == ADMIN_ROLE and list(users.values()).count(ADMIN_ROLE) == 1:
+        return response(start, "409 Conflict", {"error": "系统至少需要保留一位管理员"})
+    db.execute("""INSERT INTO user_roles(username,role) VALUES(?,?)
+                  ON CONFLICT(username) DO UPDATE SET role=excluded.role""", (username, role))
+    return response(start, "200 OK", {"username": username, "role": role})
+
+
+def students(db, day=None):
+    rows = db.execute("""SELECT students.id, name, class_name AS className, attendance.status
+                         FROM students LEFT JOIN attendance ON student_id=students.id AND day=?
+                         ORDER BY students.id""", (day,))
+    return {"students": [dict(row) for row in rows]}
+
+
+def valid_student_id(value):
+    return type(value) is int and 0 < value < 2**53
+
+
+def save_student(db, start, payload):
+    student_id = payload.get("id")
+    name, class_name = payload.get("name"), payload.get("className")
+    if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 60 or
+            not isinstance(class_name, str) or len(class_name.strip()) > 60 or
+            (student_id is not None and not valid_student_id(student_id))):
+        return response(start, "400 Bad Request", {"error": "请输入有效的姓名和班级，长度最多 60 个字符"})
+    name, class_name = name.strip(), class_name.strip()
+    if student_id is None:
+        student_id = db.execute("INSERT INTO students(name,class_name) VALUES(?,?)", (name, class_name)).lastrowid
+    elif not db.execute("UPDATE students SET name=?,class_name=? WHERE id=?", (name, class_name, student_id)).rowcount:
+        return response(start, "404 Not Found", {"error": "学生不存在"})
+    return response(start, "200 OK", {"id": student_id, "name": name, "className": class_name})
+
+
+def attendance_day(value):
+    if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+        raise ValueError("invalid attendance date")
+    return value
+
+
+def mark_attendance(db, start, payload):
+    day = attendance_day(payload.get("date"))
+    student_id, status = payload.get("studentId"), payload.get("status")
+    if not valid_student_id(student_id) or "status" not in payload or status not in (*ATTENDANCE_STATUSES, None):
+        return response(start, "400 Bad Request", {"error": "请选择有效的学生和出勤状态"})
+    if not db.execute("SELECT 1 FROM students WHERE id=?", (student_id,)).fetchone():
+        return response(start, "404 Not Found", {"error": "学生不存在"})
+    if status is None:
+        db.execute("DELETE FROM attendance WHERE day=? AND student_id=?", (day, student_id))
+    else:
+        db.execute("""INSERT INTO attendance(day,student_id,status) VALUES(?,?,?)
+                      ON CONFLICT(day,student_id) DO UPDATE SET status=excluded.status""", (day, student_id, status))
+    return response(start, "200 OK", {"studentId": student_id, "status": status})
 
 
 def subscription_state(db):
@@ -382,7 +470,7 @@ def user_profile(db, csrf, username):
     if avatar is None:
         avatar = db.execute("SELECT version FROM admin_avatars WHERE username=?", (username,)).fetchone()
     profile = {
-        "username": username, "csrf": csrf,
+        "username": username, "csrf": csrf, "role": user_role(db, username),
         "avatarUrl": f"/api/user/avatar?v={avatar['version']}" if avatar else None,
     }
     if storage:
@@ -726,7 +814,9 @@ def static_file(path, start):
     if not web_root:
         return None
     root = Path(web_root).resolve()
-    if path in ("/", "/login", "/subscription", "/markdown", "/chat") or path == "/examples" or path.startswith("/examples/"):
+    route = path.rstrip("/").lower() or "/"
+    if route in ("/", "/login", "/subscription", "/markdown", "/chat", "/users", "/students", "/attendance",
+                 "/imagelist", "/text3d", "/regular", "/examples") or route.startswith("/examples/"):
         file = root / "index.html"
     elif path.startswith("/static/") or path in ("/favicon.ico", "/manifest.json", "/robots.txt", "/logo192.png", "/logo512.png"):
         file = (root / path.lstrip("/")).resolve()
@@ -752,7 +842,8 @@ def application(environ, start):
 
 def usage_socket_session(cookies):
     with connect() as db:
-        return session({"HTTP_COOKIE": cookies}, db)
+        auth = session({"HTTP_COOKIE": cookies}, db)
+        return auth and auth["role"] == ADMIN_ROLE
 
 
 async def usage_socket(scope, receive, send, snapshot):
@@ -787,7 +878,7 @@ async def usage_socket(scope, receive, send, snapshot):
 def chat_socket_page(cookies, cursor):
     with connect() as db:
         auth = session({"HTTP_COOKIE": cookies}, db)
-        if auth:
+        if auth and auth["role"] == ADMIN_ROLE:
             return chat_page(db, auth["username"], "after" if cursor is not None else None, cursor)
 
 
@@ -920,6 +1011,8 @@ def dispatch(environ, start):
         auth = session(environ, db)
         if not auth:
             return response(start, "401 Unauthorized", {"error": "请先登录管理台"})
+        if auth["role"] != ADMIN_ROLE and path not in SHARED_API_PATHS:
+            return response(start, "403 Forbidden", {"error": "此操作需要管理员权限"})
         if method == "POST" and not hmac.compare_digest(environ.get("HTTP_X_CSRF_TOKEN", ""), auth["csrf"]):
             return response(start, "403 Forbidden", {"error": "请求校验失败，请重新登录"})
         if path == "/api/user/avatar":
@@ -928,6 +1021,12 @@ def dispatch(environ, start):
             payload = body_json(environ)
             if path == "/api/chat/messages":
                 return send_chat_message(db, start, auth["username"], payload)
+            if path == "/api/users/role":
+                return update_user_role(db, start, auth, payload)
+            if path == "/api/students":
+                return save_student(db, start, payload)
+            if path == "/api/attendance":
+                return mark_attendance(db, start, payload)
             if path in ("/api/user/avatar/upload", "/api/user/avatar/complete"):
                 storage = avatar_storage()
                 if not storage:
@@ -937,6 +1036,13 @@ def dispatch(environ, start):
                 return complete_oss_avatar_upload(start, db, auth, storage, payload.get("uploadId"))
         if path == "/api/user" and method == "GET":
             return response(start, "200 OK", user_profile(db, auth["csrf"], auth["username"]))
+        if path == "/api/users" and method == "GET":
+            return response(start, "200 OK", {"users": configured_users(db)})
+        if path == "/api/students" and method == "GET":
+            return response(start, "200 OK", students(db))
+        if path == "/api/attendance" and method == "GET":
+            day = attendance_day(parse_qs(environ.get("QUERY_STRING", "")).get("date", [None])[0])
+            return response(start, "200 OK", students(db, day))
         if path == "/api/chat/messages" and method == "GET":
             direction, cursor = chat_cursor(environ.get("QUERY_STRING", ""))
             return response(start, "200 OK", chat_page(db, auth["username"], direction, cursor))

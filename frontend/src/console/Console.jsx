@@ -1,9 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
-import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
+import { NavLink, Outlet, useLocation, useNavigate, useOutletContext } from "react-router-dom";
 import Brand from "../Brand";
 import { request } from "./api";
 import { avatarTypes, prepareAvatar, uploadAvatarToOss } from "./avatar";
 import AdminChat from "./AdminChat";
+import { Attendance, StudentManagement, UserManagement } from "./Management";
 import SubscriptionUsage from "./SubscriptionUsage";
 
 const MarkdownViewer = lazy(() => import("./MarkdownViewer"));
@@ -16,11 +17,46 @@ const formatDate = (seconds) =>
   seconds ? date.format(new Date(seconds * 1000)) : "尚无记录";
 const primary = "ui-button ui-button-primary";
 const secondary = "ui-button ui-button-secondary";
-const consoleTabs = [
-  { to: "/subscription", label: "订阅管理" },
-  { to: "/markdown", label: "Markdown 预览" },
-  { to: "/chat", label: "聊天室" },
+const adminTabs = [
+  { to: "/subscription", label: "订阅管理", page: Dashboard },
+  { to: "/attendance", label: "点名", page: Attendance, teacher: true },
+  { to: "/students", label: "学生管理", page: StudentManagement, teacher: true },
+  { to: "/users", label: "用户管理", page: UserManagement },
+  { to: "/markdown", label: "Markdown 预览", page: MarkdownPage },
+  { to: "/chat", label: "聊天室", page: AdminChat },
+  { to: "/examples", label: "交互示例" },
 ];
+const teachingTabs = adminTabs.filter(({ teacher }) => teacher);
+export const legacyExamplePaths = ["imageList", "text3D", "regular"];
+const legacyExamples = legacyExamplePaths.map((path) => `/${path.toLowerCase()}`);
+
+function ConsolePage({ page: Page }) {
+  const session = useOutletContext();
+  return <Page {...session} />;
+}
+
+export const consolePageRoutes = adminTabs.filter(({ page }) => page).map(({ to, page }) => ({
+  path: to.slice(1),
+  element: <ConsolePage page={page} />,
+}));
+
+function MarkdownPage() {
+  return (
+    <Suspense fallback={<p role="status" className="ui-panel ui-state">正在载入 Markdown 预览…</p>}>
+      <MarkdownViewer />
+    </Suspense>
+  );
+}
+
+function normalizePath(path) {
+  return path.toLowerCase().replace(/\/+$/, "") || "/";
+}
+
+function canAccess(path, tabs) {
+  return tabs.some(({ to }) => to === path || (
+    to === "/examples" && (path.startsWith("/examples/") || legacyExamples.includes(path))
+  ));
+}
 
 export function Login({ onLogin, notify }) {
   const [pending, setPending] = useState(false);
@@ -59,13 +95,13 @@ export function Login({ onLogin, notify }) {
       </div>
       <div className="login-content">
         <h1 id="login-title" className="ui-title">
-          登录订阅管理台
+          登录管理台
         </h1>
-        <p className="ui-description">使用管理员手机号和密码登录，管理你的私人订阅。</p>
+        <p className="ui-description">使用手机号和密码登录。</p>
         <form onSubmit={submit} className="mt-8 space-y-5">
           <div>
             <label htmlFor="username" className="ui-label">
-              管理员账号
+              手机号
             </label>
             <input
               id="username"
@@ -375,10 +411,11 @@ function AccountMenu({ profile, pending, onChangeAvatar, onLogout }) {
   const trigger = useRef(null);
   const fileInput = useRef(null);
   const panelId = useId();
-  const adminPhone = profile.username;
-  const maskedAdminPhone =
-    typeof adminPhone === "string" && /^\d{11}$/.test(adminPhone)
-      ? `${adminPhone.slice(0, 3)}****${adminPhone.slice(-4)}`
+  const { username } = profile;
+  const roleName = profile.role === "teacher" ? "教师" : "管理员";
+  const maskedPhone =
+    typeof username === "string" && /^\d{11}$/.test(username)
+      ? `${username.slice(0, 3)}****${username.slice(-4)}`
       : null;
 
   useEffect(() => {
@@ -424,7 +461,7 @@ function AccountMenu({ profile, pending, onChangeAvatar, onLogout }) {
         ref={trigger}
         type="button"
         className="site-account-trigger"
-        aria-label="管理员账号菜单"
+        aria-label={`${roleName}账号菜单`}
         aria-expanded={open}
         aria-controls={panelId}
         onClick={() => setOpen(!open)}
@@ -435,9 +472,9 @@ function AccountMenu({ profile, pending, onChangeAvatar, onLogout }) {
         <div className="site-account-profile">
           <Avatar url={profile.avatarUrl} />
           <div>
-            <p className="site-account-name">管理员</p>
-            {maskedAdminPhone && (
-              <p className="site-admin-phone">{maskedAdminPhone}</p>
+            <p className="site-account-name">{roleName}</p>
+            {maskedPhone && (
+              <p className="site-admin-phone">{maskedPhone}</p>
             )}
           </div>
           <input
@@ -485,7 +522,9 @@ export default function Console() {
   const [failure, setFailure] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
-  const isMarkdown = location.pathname === "/markdown";
+  const path = normalizePath(location.pathname);
+  const tabs = profile?.role === "admin" ? adminTabs : teachingTabs;
+  const allowed = profile && canAccess(path, tabs);
   const onSessionExpired = useCallback(() => {
     setProfile(null);
     notify({ text: "登录已过期，请重新登录。", error: true });
@@ -507,18 +546,45 @@ export default function Console() {
       });
     return () => controller.abort();
   }, []);
+
+  const csrf = profile?.csrf;
+  useEffect(() => {
+    if (!csrf) return;
+    let controller;
+    function refreshProfile() {
+      controller?.abort();
+      const next = new AbortController();
+      controller = next;
+      request("/api/user", { signal: next.signal })
+        .then((value) => {
+          if (!next.signal.aborted) setProfile((current) => current?.csrf === csrf ? value : current);
+        })
+        .catch((error) => {
+          if (!next.signal.aborted && error.status === 401) onSessionExpired();
+        });
+    }
+    window.addEventListener("focus", refreshProfile);
+    const interval = window.setInterval(refreshProfile, 15_000);
+    return () => {
+      window.removeEventListener("focus", refreshProfile);
+      window.clearInterval(interval);
+      controller?.abort();
+    };
+  }, [csrf, profile?.role, onSessionExpired]);
+
   useEffect(() => {
     if (profile === undefined) return;
-    if (!profile && location.pathname !== "/login") {
+    if (!profile && path !== "/login") {
       navigate("/login", { replace: true, state: { from: location.pathname } });
-    } else if (
-      profile &&
-      (location.pathname === "/" || location.pathname === "/login")
-    ) {
-      const destination = consoleTabs.find(({ to }) => to === location.state?.from);
-      navigate(destination?.to ?? "/subscription", { replace: true });
+    } else if (profile && !allowed) {
+      const destination = path === "/login" ? location.state?.from : undefined;
+      navigate(typeof destination === "string" && canAccess(normalizePath(destination), tabs) ? destination : tabs[0].to, { replace: true });
     }
-  }, [profile, location.pathname, location.state, navigate]);
+  }, [allowed, profile, path, tabs, location.pathname, location.state, navigate]);
+
+  function changeOwnRole(user) {
+    setProfile((current) => current?.username === user.username ? { ...current, role: user.role } : current);
+  }
 
   async function changeAvatar(file) {
     if (pending) return;
@@ -563,7 +629,7 @@ export default function Console() {
           {profile ? (
             <nav aria-label="平台导航" className="site-navigation">
               <div className="site-tabs">
-                {consoleTabs.map((item) => (
+                {tabs.map((item) => (
                   <NavLink
                     key={item.to}
                     to={item.to}
@@ -610,35 +676,14 @@ export default function Console() {
           <p role="status" className="ui-panel ui-state">
             正在连接管理台…
           </p>
-        ) : profile && location.pathname === "/chat" ? (
-          <AdminChat csrf={profile.csrf} onSessionExpired={onSessionExpired} />
-        ) : profile && isMarkdown ? (
-          <Suspense
-            fallback={
-              <p role="status" className="ui-panel ui-state">
-                正在载入 Markdown 预览…
-              </p>
-            }
-          >
-            <MarkdownViewer />
-          </Suspense>
-        ) : profile && location.pathname === "/subscription" ? (
-          <Dashboard
-            csrf={profile.csrf}
-            onSessionExpired={onSessionExpired}
-            notify={notify}
-            pending={pending}
-            setPending={setPending}
-          />
         ) : profile === null ? (
           <Login onLogin={setProfile} notify={notify} />
+        ) : allowed ? (
+          <Outlet context={{ profile, csrf, onSessionExpired, notify, pending, setPending, onRoleChange: changeOwnRole }} />
         ) : null}
       </main>
       <footer className="ui-container site-footer">
         <span>zml-proxy</span>
-        <Link to="/examples">
-          查看示例 <span aria-hidden="true">↗</span>
-        </Link>
       </footer>
     </div>
   );

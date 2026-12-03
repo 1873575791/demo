@@ -81,12 +81,71 @@ class ConsoleTests(unittest.TestCase):
         for path in ("/api/user", "/api/subscription"):
             self.assertEqual(self.call(path)["status"], 401)
         profile = self.login()
-        self.assertEqual(set(profile), {"csrf", "username", "avatarUrl"})
+        self.assertEqual(set(profile), {"csrf", "username", "avatarUrl", "role"})
+        self.assertEqual(profile["role"], "admin")
         self.assertEqual(json.loads(self.call("/api/user")["body"]), profile)
         subscription = json.loads(self.call("/api/subscription")["body"])
         self.assertIn("subscriptionUrl", subscription)
         self.assertTrue({"username", "csrf", "avatarUrl"}.isdisjoint(subscription))
         self.assertEqual(json.loads(self.call("/api/state")["body"]), subscription)
+
+    def test_role_changes_apply_to_existing_sessions_and_protect_admin_apis(self):
+        username = "18000000001"
+        (self.root / "runtime" / "admin-accounts.json").write_text(json.dumps({username: self.encoded}))
+        admin = self.login()
+        signed_in = self.call("/api/session", "POST", {"username": username, "password": self.password})
+        cookie = signed_in["headers"]["Set-Cookie"].split(";")[0]
+        csrf = json.loads(signed_in["body"])["csrf"]
+        users = self.call("/api/users")
+        self.assertEqual(json.loads(users["body"]), {"users": [
+            {"username": username, "role": "admin"}, {"username": server.ADMIN_USERNAME, "role": "admin"},
+        ]})
+
+        path = "/api/users/role"
+        demote = {"username": username, "role": "teacher"}
+        self.assertEqual(self.call(path, "POST", demote)["status"], 403)
+        self.assertEqual(self.call(path, "POST", {**demote, "role": "other"}, csrf=admin["csrf"])["status"], 400)
+        self.assertEqual(self.call(path, "POST", demote, csrf=admin["csrf"])["status"], 200)
+        server.initialize()
+        self.assertEqual(json.loads(self.call("/api/user", cookie=cookie)["body"])["role"], "teacher")
+        self.assertEqual(json.loads(self.call("/api/session", "POST", {
+            "username": username, "password": self.password,
+        })["body"])["role"], "teacher")
+        for endpoint in ("/api/users", "/api/state", "/api/subscription", "/api/usage", "/api/chat/messages"):
+            self.assertEqual(self.call(endpoint, cookie=cookie)["status"], 403)
+        for endpoint in (path, "/api/reset", "/api/chat/messages"):
+            self.assertEqual(self.call(endpoint, "POST", demote, cookie=cookie, csrf=csrf)["status"], 403)
+        self.assertFalse(server.usage_socket_session(cookie))
+        self.assertIsNone(server.chat_socket_page(cookie, None))
+        self.assertEqual(self.call(path, "POST", {**demote, "username": server.ADMIN_USERNAME}, csrf=admin["csrf"])["status"], 409)
+
+        self.assertEqual(self.call(path, "POST", {**demote, "role": "admin"}, csrf=admin["csrf"])["status"], 200)
+        self.assertEqual(self.call("/api/users", cookie=cookie)["status"], 200)
+
+    def test_teacher_can_edit_roster_and_record_attendance_by_date(self):
+        username = "18000000001"
+        (self.root / "runtime" / "admin-accounts.json").write_text(json.dumps({username: self.encoded}))
+        admin = self.login()
+        self.call("/api/users/role", "POST", {"username": username, "role": "teacher"}, csrf=admin["csrf"])
+        signed_in = self.call("/api/session", "POST", {"username": username, "password": self.password})
+        teacher = {"cookie": signed_in["headers"]["Set-Cookie"].split(";")[0], "csrf": json.loads(signed_in["body"])["csrf"]}
+        roster, attendance = "/api/students", "/api/attendance"
+        info = {"name": "张三", "className": "一班"}
+        self.assertEqual(self.call(roster, cookie="")["status"], 401)
+        self.assertEqual(self.call(roster, "POST", info, cookie=teacher["cookie"])["status"], 403)
+        saved = self.call(roster, "POST", info, **teacher)
+        self.assertEqual(saved["status"], 200)
+        student = json.loads(saved["body"])
+        entry = {"date": "2026-12-03", "studentId": student["id"], "status": "present"}
+        self.assertEqual(self.call(attendance, "POST", {**entry, "date": "2026-02-30"}, **teacher)["status"], 400)
+        self.assertEqual(self.call(attendance, "POST", entry, **teacher)["status"], 200)
+        self.assertEqual(self.call(roster, "POST", {**student, "className": "二班"}, **teacher)["status"], 200)
+        for day, status in (("2026-12-03", "present"), ("2026-12-04", None)):
+            result = self.call(attendance, query=f"date={day}")
+            self.assertEqual(json.loads(result["body"]), {"students": [{**student, "className": "二班", "status": status}]})
+        self.assertEqual(self.call(attendance, "POST", {**entry, "status": None}, **teacher)["status"], 200)
+        result = self.call(attendance, query="date=2026-12-03")
+        self.assertIsNone(json.loads(result["body"])["students"][0]["status"])
 
     def test_cookie_security_flags(self):
         r = self.call("/api/session", "POST", {"username": server.ADMIN_USERNAME, "password": self.password})
@@ -564,7 +623,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call("/api/state", cookie="vpn_session=legacy-session")["status"], 401)
 
     def test_static_routes_and_private_files(self):
-        for path in ["/", "/login", "/subscription", "/markdown", "/chat", "/examples/regular"]:
+        for path in ["/", "/login", "/subscription", "/markdown", "/chat", "/users", "/students", "/attendance", "/examples/regular", "/regular"]:
             self.assertEqual(self.call(path)["status"], 200)
         self.assertEqual(self.call("/static/../../server.py")["status"], 404)
         self.assertEqual(self.call("/api/state")["status"], 401)

@@ -6,8 +6,8 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
-import Console from "./Console";
+import { MemoryRouter, useRoutes } from "react-router-dom";
+import Console, { consolePageRoutes } from "./Console";
 import { prepareAvatar } from "./avatar";
 
 jest.mock("./avatar", () => ({
@@ -21,13 +21,16 @@ jest.mock("./MarkdownViewer", () => ({
 }));
 
 function open(path) {
+  function TestRoutes() {
+    return useRoutes([{ path: "/", element: <Console />, children: [
+      ...consolePageRoutes,
+      { path: "login", element: <></> },
+      { path: "examples/regular", element: <h1>文本效果示例</h1> },
+    ] }]);
+  }
   render(
     <MemoryRouter initialEntries={[path]}>
-      <Routes>
-        {["/login", "/subscription", "/markdown", "/chat"].map((route) => (
-          <Route key={route} path={route} element={<Console />} />
-        ))}
-      </Routes>
+      <TestRoutes />
     </MemoryRouter>,
   );
 }
@@ -36,6 +39,7 @@ const profile = {
   csrf: "fixture-csrf",
   username: "18000000001",
   avatarUrl: null,
+  role: "admin",
 };
 
 const subscription = {
@@ -80,13 +84,86 @@ async function socketAt(index) {
   return sockets[index];
 }
 
+test.each(["/users", "/subscription", "/markdown", "/chat", "/examples/regular"])(
+  "redirects a teacher from %s and exposes only the teaching pages",
+  async (path) => {
+    global.fetch = jest.fn(async (url) => ({
+      ok: true,
+      json: async () => url === "/api/user" ? { ...profile, role: "teacher" } : { students: [] },
+    }));
+    open(path);
+    await screen.findByText("暂无学生。");
+    const navigation = within(screen.getByRole("navigation", { name: "平台导航" }));
+    expect(navigation.getAllByRole("link").map((link) => link.textContent)).toEqual(["点名", "学生管理"]);
+    expect(navigation.getByRole("button", { name: "教师账号菜单" })).toBeInTheDocument();
+    expect(global.fetch.mock.calls.map(([url]) => url).every((url) => url === "/api/user" || url.startsWith("/api/attendance?"))).toBe(true);
+  },
+);
+
+test("lets an administrator list accounts and save a role change", async () => {
+  const teacher = { username: "18000000002", role: "admin" };
+  global.fetch = jest.fn(async (url) => ({
+    ok: true,
+    json: async () => ({
+      "/api/user": profile,
+      "/api/users": { users: [profile, teacher] },
+      "/api/users/role": { ...teacher, role: "teacher" },
+    })[url],
+  }));
+  open("/users");
+  const row = within(await screen.findByRole("row", { name: /18000000002/ }));
+  fireEvent.change(row.getByRole("combobox"), { target: { value: "teacher" } });
+  fireEvent.click(row.getByRole("button", { name: "保存角色" }));
+  expect(await screen.findByRole("status")).toHaveTextContent("角色更新为教师");
+  expect(global.fetch).toHaveBeenCalledWith("/api/users/role", expect.objectContaining({
+    method: "POST",
+    body: JSON.stringify({ username: teacher.username, role: "teacher" }),
+    headers: expect.objectContaining({ "X-CSRF-Token": profile.csrf }),
+  }));
+  expect(within(screen.getByRole("row", { name: /18000000002/ })).getByRole("cell", { name: "教师" })).toBeInTheDocument();
+  expect(within(screen.getByRole("navigation", { name: "平台导航" })).getAllByRole("link")).toHaveLength(7);
+});
+
+test("updates an open administration page when the account becomes a teacher", async () => {
+  let role = "admin";
+  global.fetch = jest.fn(async (url) => ({
+    ok: true,
+    json: async () => url === "/api/user" ? { ...profile, role } : { students: [] },
+  }));
+  open("/examples/regular");
+  await screen.findByRole("heading", { name: "文本效果示例" });
+  role = "teacher";
+  fireEvent.focus(window);
+  await screen.findByText("暂无学生。");
+  expect(screen.getByRole("heading", { name: "点名" })).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "用户管理" })).not.toBeInTheDocument();
+});
+
+test("records attendance from the student roster", async () => {
+  const student = { id: 1, name: "张三", className: "一班", status: null };
+  global.fetch = jest.fn(async (url, { method }) => ({
+    ok: true,
+    json: async () => url === "/api/user" ? { ...profile, role: "teacher" }
+      : method === "POST" ? { studentId: student.id, status: "present" } : { students: [student] },
+  }));
+  open("/attendance");
+  const status = await screen.findByLabelText("张三 的出勤状态");
+  const selectedDate = screen.getByLabelText("点名日期").value;
+  fireEvent.change(status, { target: { value: "present" } });
+  await waitFor(() => expect(status).toHaveValue("present"));
+  expect(global.fetch).toHaveBeenCalledWith("/api/attendance", expect.objectContaining({
+    method: "POST",
+    body: JSON.stringify({ date: selectedDate, studentId: student.id, status: "present" }),
+  }));
+});
+
 test("protects direct Markdown entry and returns there after login", async () => {
   global.fetch = jest
     .fn()
     .mockResolvedValueOnce({ ok: false, status: 401, json: async () => ({}) })
     .mockResolvedValue({ ok: true, json: async () => profile });
   open("/markdown");
-  await screen.findByRole("heading", { name: "登录订阅管理台" });
+  await screen.findByRole("heading", { name: "登录管理台" });
   expect(
     screen.queryByRole("navigation", { name: "平台导航" }),
   ).not.toBeInTheDocument();
@@ -183,7 +260,7 @@ test("opens the admin chat after signing in and receives live messages without d
 
   try {
     open("/chat");
-    await screen.findByRole("heading", { name: "登录订阅管理台" });
+    await screen.findByRole("heading", { name: "登录管理台" });
     expect(global.fetch).not.toHaveBeenCalledWith(path, expect.anything());
     fireEvent.change(screen.getByLabelText("登录密码"), {
       target: { value: "fixture-password" },
@@ -373,7 +450,7 @@ test("signs out from the Markdown page's navigation", async () => {
   );
   fireEvent.click(within(navigation).getByRole("button", { name: "退出登录" }));
 
-  await screen.findByRole("heading", { name: "登录订阅管理台" });
+  await screen.findByRole("heading", { name: "登录管理台" });
   expect(screen.queryByText("180****0001")).not.toBeInTheDocument();
   expect(global.fetch).toHaveBeenCalledWith(
     "/api/logout",

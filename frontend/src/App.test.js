@@ -11,8 +11,8 @@ test("submits the administrator login without placing credentials in a URL", asy
       json: async () => ({ csrf: "fixture-csrf" }),
     });
   render(<Login onLogin={onLogin} notify={notify} />);
-  expect(screen.getByLabelText("管理员账号")).toHaveValue("18735755791");
-  fireEvent.change(screen.getByLabelText("管理员账号"), {
+  expect(screen.getByLabelText("手机号")).toHaveValue("18735755791");
+  fireEvent.change(screen.getByLabelText("手机号"), {
     target: { value: "18000000001" },
   });
   fireEvent.change(screen.getByLabelText("登录密码"), {
