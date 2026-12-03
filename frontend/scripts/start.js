@@ -30,6 +30,7 @@ const semver = require('semver');
 const paths = require('../config/paths');
 const configFactory = require('../config/webpack.config');
 const createDevServerConfig = require('../config/webpackDevServer.config');
+const { trustedDevOrigins, createOriginTranslator } = require('../config/proxyOrigin');
 const getClientEnvironment = require('../config/env');
 const react = require(require.resolve('react', { paths: [paths.appPath] }));
 
@@ -102,6 +103,9 @@ checkBrowsers(paths.appPath, isInteractive)
     const frontendOrigin = new URL(urls.localUrlForBrowser).origin;
     const apiOrigin = process.env.API_PROXY_ORIGIN ||
       (target.origin === 'https://zmlproxy.icu' ? target.origin : frontendOrigin);
+    // Browsers may open the dev server via 127.0.0.1 or the LAN address; all of
+    // those origins are our own browser and must keep a trustworthy Origin.
+    const translateOrigin = createOriginTranslator(trustedDevOrigins(urls, protocol), apiOrigin);
     const proxyConfig = [{
       context: ['/api/', '/sub/', '/healthz'],
       target: target.origin,
@@ -109,17 +113,18 @@ checkBrowsers(paths.appPath, isInteractive)
       secure: true,
       ws: true,
       onProxyReqWs(proxyReq, req) {
-        if (req.headers.origin === frontendOrigin) {
-          proxyReq.setHeader('origin', apiOrigin);
+        const origin = translateOrigin(req.headers.origin);
+        if (origin) {
+          proxyReq.setHeader('origin', origin);
         } else {
           proxyReq.removeHeader('origin');
         }
       },
       onProxyReq(proxyReq, req) {
-        // Only translate requests from this development server's browser origin.
-        if (req.headers.origin === frontendOrigin) {
-          proxyReq.setHeader('origin', apiOrigin);
-        } else if (apiOrigin !== frontendOrigin) {
+        const origin = translateOrigin(req.headers.origin);
+        if (origin) {
+          proxyReq.setHeader('origin', origin);
+        } else {
           proxyReq.removeHeader('origin');
         }
       },
