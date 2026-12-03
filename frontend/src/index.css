@@ -2014,15 +2014,11 @@ button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):is(
   overflow: hidden;
 }
 
-.admin-chat-header,
-.admin-chat-actions {
+.admin-chat-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-}
-
-.admin-chat-header {
   padding: 0.9rem var(--chat-gutter);
   border-bottom: 1px solid var(--ui-line);
 }
@@ -2103,6 +2099,22 @@ button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):is(
   border-radius: 12px 3px 12px 12px;
   background: var(--ui-tint);
 }
+.admin-chat-image {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  vertical-align: middle;
+  border-radius: 8px;
+  background: var(--ui-surface);
+}
+.admin-chat-image img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+.admin-chat-image + .admin-chat-image {
+  margin-inline-start: 0.25rem;
+}
 .admin-chat-empty {
   display: grid;
   height: 100%;
@@ -2110,23 +2122,135 @@ button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):is(
   color: var(--ui-muted);
 }
 .admin-chat-composer {
-  padding: 0.85rem var(--chat-gutter);
-  border-top: 1px solid var(--ui-line);
+  padding: 0.35rem var(--chat-gutter) 1rem;
+  background: var(--ui-background);
 }
-.admin-chat-composer textarea {
-  resize: none;
+.admin-chat-compose-box {
+  border: 1px solid var(--ui-line);
+  border-radius: clamp(1rem, 3vw, 1.5rem);
+  background: var(--ui-surface);
+  box-shadow: 0 2px 6px #18274b0a;
+}
+.admin-chat-compose-box:focus-within {
+  border-color: var(--ui-accent);
+}
+.site-shell .admin-chat-input:focus-visible {
+  outline: none;
+}
+.admin-chat-input {
+  min-height: 6.5rem;
+  max-height: 13rem;
+  padding: 0.95rem clamp(0.8rem, 3vw, 1.25rem) 0.45rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: text;
+}
+.admin-chat-input[data-empty="true"]::before {
+  content: attr(data-placeholder);
+  color: var(--ui-muted);
+  pointer-events: none;
+}
+.admin-chat-input[data-empty="false"]::after {
+  content: "\200B";
+}
+.admin-chat-draft-attachment {
+  display: inline-block;
+  position: relative;
+  max-width: min(100%, 12rem);
+  margin-inline-end: 0.3rem;
+  vertical-align: middle;
+}
+.admin-chat-draft-image {
+  display: block;
+  max-width: 100%;
+  max-height: 6rem;
+  border-radius: 6px;
+}
+.admin-chat-draft-remove {
+  position: absolute;
+  inset-block-start: 0.2rem;
+  inset-inline-end: 0.2rem;
+  display: grid;
+  width: 1.5rem;
+  height: 1.5rem;
+  place-items: center;
+  border-radius: 50%;
+  background: #151d34d9;
+  color: #fff;
+  line-height: 1;
+}
+.admin-chat-draft-remove::before {
+  content: "×";
+}
+.admin-chat-draft-remove:hover:not(:disabled) {
+  background: var(--ui-ink);
+}
+.admin-chat-draft-remove:disabled {
+  opacity: 0.5;
+}
+.admin-chat-over-limit {
+  color: #b42336;
 }
 .admin-chat-actions {
-  margin-top: 0.55rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.15rem 0.5rem;
+  padding: 0.35rem clamp(0.5rem, 2vw, 0.75rem) 0.55rem;
+}
+.admin-chat-tools,
+.admin-chat-submit {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
   color: var(--ui-muted);
   font-size: 0.8125rem;
-  flex-wrap: wrap;
 }
-.admin-chat-shortcuts {
-  margin-right: auto;
+.admin-chat-submit {
+  margin-inline-start: auto;
+  gap: 0.6rem;
 }
-.admin-chat-actions button {
-  min-width: 5rem;
+.admin-chat-tool {
+  display: inline-flex;
+  min-height: 2.5rem;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem 0.55rem;
+  border-radius: 0.7rem;
+  color: var(--ui-muted);
+  font-weight: 600;
+}
+.admin-chat-tool:hover:not(:disabled) {
+  color: var(--ui-accent);
+  background: var(--ui-tint);
+}
+.admin-chat-tool:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.admin-chat-tool svg {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+.admin-chat-send {
+  min-width: 5.25rem;
+  min-height: 2.5rem;
+  border-radius: 999px;
+}
+.admin-chat-send:disabled {
+  color: var(--ui-muted);
+  background: var(--ui-tint);
+  opacity: 1;
+}
+.admin-chat-paste-hint {
+  white-space: nowrap;
+}
+@media (max-width: 30rem) {
+  .admin-chat-paste-hint {
+    display: none;
+  }
 }
 @media (min-width: 48rem) {
   .markdown-editor {

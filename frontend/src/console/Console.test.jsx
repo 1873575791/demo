@@ -62,6 +62,7 @@ const subscription = {
 };
 
 const browserSocket = global.WebSocket;
+const browserCrypto = global.crypto;
 let sockets;
 beforeEach(() => {
   sockets = [];
@@ -75,6 +76,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   global.WebSocket = browserSocket;
+  global.crypto = browserCrypto;
 });
 
 function mockDashboard() {
@@ -342,15 +344,16 @@ test("opens the admin chat after signing in and receives live messages without d
 
     const composer = screen.getByLabelText("消息");
     const send = screen.getByRole("button", { name: "发送" });
-    fireEvent.change(composer, { target: { value: reply.text } });
+    composer.textContent = reply.text;
+    fireEvent.input(composer);
     fireEvent.click(send);
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "发送失败，请重试",
     );
-    expect(composer).toHaveValue(reply.text);
+    expect(composer).toHaveTextContent(reply.text);
     fireEvent.click(send);
     await within(log).findByText(reply.text);
-    expect(composer).toHaveValue("");
+    expect(composer).toBeEmptyDOMElement();
     expect(global.fetch).toHaveBeenCalledWith(
       path,
       expect.objectContaining({
@@ -415,23 +418,135 @@ test("sends the draft on Enter and keeps Shift+Enter as a newline", async () => 
   });
   open("/chat");
   const composer = await screen.findByLabelText("消息");
-  expect(composer).toHaveAttribute("rows", "4");
+  expect(composer).toHaveAttribute("contenteditable", "true");
   expect(
     screen.getByText("Enter 发送 · Shift + Enter 换行"),
   ).toBeInTheDocument();
-  fireEvent.change(composer, { target: { value: "第一行" } });
+  composer.textContent = "第一行";
+  fireEvent.input(composer);
   fireEvent.keyDown(composer, { key: "Enter", shiftKey: true });
   expect(posts).toBe(0);
-  fireEvent.change(composer, { target: { value: "第一行\n第二行" } });
+  expect(composer.textContent).toBe("第一行\n");
+  fireEvent.paste(composer, { clipboardData: { getData: () => "第二行" } });
   fireEvent.keyDown(composer, { key: "Enter" });
   try {
     const log = screen.getByRole("log", { name: "聊天消息" });
     await within(log).findByText("第一行 第二行");
     expect(posts).toBe(1);
-    expect(composer).toHaveValue("");
+    expect(composer).toBeEmptyDOMElement();
   } finally {
     global.crypto = browserCrypto;
   }
+});
+
+test("keeps multiple draft images and sends them in order with the text", async () => {
+  global.crypto = { getRandomValues: (bytes) => bytes.fill(42) };
+  const path = "/api/chat/images";
+  const images = [
+    { url: `${path}/12`, width: 800, height: 600, position: 0 },
+    { url: `${path}/12/1`, width: 800, height: 600, position: 3 },
+  ];
+  const sent = {
+    id: 12, sender: "180****0001", own: true, text: "截图📌补充说明", sentAt: 1700000000, images,
+  };
+  const ok = (data) => ({ ok: true, json: async () => data });
+  const uploads = [];
+  const posts = [];
+  const chunks = [];
+  global.fetch = jest.fn(async (url, { method, body, headers }) => {
+    if (url === "/api/user") return ok(profile);
+    if (url === `${path}/start`) {
+      uploads.push(JSON.parse(body));
+      return ok({ uploadId: `fixture-upload-${uploads.length}`, chunkBytes: 4096 });
+    }
+    if (url.startsWith(`${path}/chunk?`)) {
+      expect(headers).toMatchObject({
+        "Content-Type": "application/octet-stream", "X-CSRF-Token": profile.csrf,
+      });
+      chunks.push([url, body.size]);
+      return ok({ ok: true });
+    }
+    if (url === "/api/chat/messages" && method === "POST") {
+      posts.push(JSON.parse(body));
+      if (posts.length === 1) {
+        return { ok: false, status: 503, json: async () => ({ error: "发送失败，请重试" }) };
+      }
+      return ok(sent);
+    }
+    return ok({ messages: [], hasMore: false });
+  });
+
+  open("/chat");
+  const composer = await screen.findByLabelText("消息");
+  const editor = within(composer);
+  const picker = screen.getByLabelText("图片文件");
+  expect(picker).toHaveAttribute("multiple");
+  const openPicker = jest.spyOn(picker, "click");
+  fireEvent.click(screen.getByRole("button", { name: "选择图片" }));
+  expect(openPicker).toHaveBeenCalledTimes(1);
+  fireEvent.change(picker, { target: { files: [
+    new File(["file"], "photo.jpg", { type: "image/jpeg" }),
+    new File(["ignored"], "discard.jpg", { type: "image/jpeg" }),
+  ] } });
+  const [chosen, discarded] = editor.getAllByAltText("待发送图片预览");
+  expect(chosen).toHaveAttribute("title", "photo.jpg");
+  await waitFor(() => expect(chosen).toHaveAttribute(
+    "src", expect.stringMatching(/^data:image\/jpeg;base64,/),
+  ));
+  expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+  fireEvent.click(editor.getByRole("button", { name: "移除图片 discard.jpg" }));
+  expect(discarded).not.toBeInTheDocument();
+  expect(chosen).toBeInTheDocument();
+
+  const screenshot = new File([new Uint8Array(4100)], "screenshot.png", { type: "image/png" });
+  const caret = document.createRange();
+  caret.selectNodeContents(composer);
+  caret.collapse(false);
+  window.getSelection().removeAllRanges();
+  window.getSelection().addRange(caret);
+  fireEvent.paste(composer, { clipboardData: { getData: () => "截图📌说明" } });
+  caret.setStart(composer.lastChild, "截图📌".length);
+  caret.collapse(true);
+  window.getSelection().removeAllRanges();
+  window.getSelection().addRange(caret);
+  fireEvent.paste(composer, { clipboardData: { files: [screenshot] } });
+  const [, preview] = editor.getAllByAltText("待发送图片预览");
+  const screenshotNode = preview.parentElement;
+  await waitFor(() => expect(preview).toHaveAttribute(
+    "src", expect.stringMatching(/^data:image\/png;base64,/),
+  ));
+  expect(screenshotNode.previousSibling.textContent).toBe("截图📌");
+  expect(screenshotNode.nextSibling.textContent).toBe("说明");
+  fireEvent.paste(composer, { clipboardData: { getData: () => "补充" } });
+  expect(screenshotNode.nextSibling.textContent).toBe("补充");
+  fireEvent.keyDown(composer, { key: "Enter" });
+  expect(await screen.findByRole("alert")).toHaveTextContent("发送失败，请重试");
+  expect(preview).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+
+  const log = screen.getByRole("log", { name: "聊天消息" });
+  const links = await within(log).findAllByRole("link", { name: "查看原图" });
+  expect(links.map((link) => link.getAttribute("href"))).toEqual(images.map((image) => image.url));
+  expect(links[1].previousSibling.textContent).toBe("截图📌");
+  expect(links[1].nextSibling.textContent).toBe("补充说明");
+  expect(composer).toBeEmptyDOMElement();
+  expect(uploads).toEqual([
+    { size: 4, contentType: "image/jpeg" },
+    { size: 4100, contentType: "image/png" },
+  ]);
+  expect(chunks).toEqual([
+    [`${path}/chunk?uploadId=fixture-upload-1&index=0`, 4],
+    [`${path}/chunk?uploadId=fixture-upload-2&index=0`, 4096],
+    [`${path}/chunk?uploadId=fixture-upload-2&index=1`, 4],
+  ]);
+  expect(posts).toEqual([
+    { text: sent.text, clientId: expect.stringMatching(/^[0-9a-f]{32}$/), attachments: [
+      { uploadId: "fixture-upload-1", position: 0 },
+      { uploadId: "fixture-upload-2", position: 3 },
+    ] },
+    posts[0],
+  ]);
+  openPicker.mockRestore();
 });
 
 test("dismisses the account menu with Escape or a click outside", async () => {

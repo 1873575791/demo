@@ -56,6 +56,11 @@ USAGE_INTERVAL = 1
 CHAT_PAGE_SIZE = 50
 CHAT_MESSAGE_LIMIT = 500
 CHAT_SOCKET_RECHECK = 15
+CHAT_IMAGE_BYTES = 5 * 1024 * 1024
+CHAT_IMAGES_PER_MESSAGE = 9
+CHAT_IMAGE_CHUNK_BYTES = 4096
+CHAT_IMAGE_UPLOAD_TTL = 15 * 60
+CHAT_IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp")
 _oss_role_credentials = None
 
 
@@ -304,6 +309,26 @@ def initialize():
         db.execute("""CREATE TABLE IF NOT EXISTS admin_chat_messages (
             id INTEGER PRIMARY KEY, username TEXT NOT NULL, client_id TEXT NOT NULL,
             text TEXT NOT NULL, sent_at INTEGER NOT NULL, UNIQUE(username, client_id))""")
+        chat_image_columns = {row[1] for row in db.execute("PRAGMA table_info(admin_chat_images)")}
+        if chat_image_columns and "ordinal" not in chat_image_columns:
+            db.execute("ALTER TABLE admin_chat_images RENAME TO admin_chat_images_legacy")
+        db.execute("""CREATE TABLE IF NOT EXISTS admin_chat_images (
+            message_id INTEGER NOT NULL REFERENCES admin_chat_messages(id),
+            ordinal INTEGER NOT NULL DEFAULT 0,
+            content_type TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
+            image BLOB NOT NULL, text_position INTEGER, PRIMARY KEY(message_id, ordinal))""")
+        if chat_image_columns and "ordinal" not in chat_image_columns:
+            position = "text_position" if "text_position" in chat_image_columns else "NULL"
+            db.execute(f"""INSERT INTO admin_chat_images
+                SELECT message_id, 0, content_type, width, height, image, {position}
+                FROM admin_chat_images_legacy""")
+            db.execute("DROP TABLE admin_chat_images_legacy")
+        db.execute("""CREATE TABLE IF NOT EXISTS admin_chat_image_uploads (
+            upload_id TEXT PRIMARY KEY, session_hash TEXT NOT NULL,
+            size INTEGER NOT NULL, content_type TEXT NOT NULL, expires INTEGER NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS admin_chat_image_chunks (
+            upload_id TEXT NOT NULL REFERENCES admin_chat_image_uploads(upload_id),
+            idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(upload_id, idx))""")
         db.execute("INSERT OR IGNORE INTO state(id,admin_hash,token,version,updated) VALUES(1,?,?,1,?)",
                    (digest(secrets.token_urlsafe(32)), secrets.token_urlsafe(32), int(time.time())))
     (directory / "state.sqlite").chmod(0o600)
@@ -697,10 +722,33 @@ def subscription_state(db):
     }
 
 
-def chat_message(row, username):
+def chat_message(row, username, images):
     sender = row["username"]
-    return {"id": row["id"], "sender": f"{sender[:3]}****{sender[-4:]}",
-            "own": sender == username, "text": row["text"], "sentAt": row["sent_at"]}
+    message = {"id": row["id"], "sender": f"{sender[:3]}****{sender[-4:]}",
+               "own": sender == username, "text": row["text"], "sentAt": row["sent_at"]}
+    if len(images) == 1:
+        message["image"] = images[0]
+    elif images:
+        message["images"] = images
+    return message
+
+
+def chat_images(db, message_ids):
+    if not message_ids:
+        return {}
+    placeholders = ", ".join("?" for _ in message_ids)
+    rows = db.execute(f"""SELECT message_id, ordinal, width, height, text_position FROM admin_chat_images
+                          WHERE message_id IN ({placeholders}) ORDER BY message_id, ordinal""", message_ids)
+    images = {}
+    for row in rows:
+        url = f"/api/chat/images/{row['message_id']}"
+        if row["ordinal"]:
+            url += f"/{row['ordinal']}"
+        image = {"url": url, "width": row["width"], "height": row["height"]}
+        if row["text_position"] is not None:
+            image["position"] = row["text_position"]
+        images.setdefault(row["message_id"], []).append(image)
+    return images
 
 
 def chat_cursor(query):
@@ -728,22 +776,159 @@ def chat_page(db, username, direction, cursor):
     page = rows[:CHAT_PAGE_SIZE]
     if direction != "after":
         page.reverse()
-    return {"messages": [chat_message(row, username) for row in page], "hasMore": len(rows) > CHAT_PAGE_SIZE}
+    images = chat_images(db, [row["id"] for row in page])
+    return {"messages": [chat_message(row, username, images.get(row["id"], ())) for row in page],
+            "hasMore": len(rows) > CHAT_PAGE_SIZE}
 
 
-def send_chat_message(db, start, username, payload):
+def start_chat_image_upload(db, start, auth, payload):
+    size, content_type = payload.get("size"), payload.get("contentType")
+    if type(size) is not int or not 0 < size <= CHAT_IMAGE_BYTES:
+        return response(start, "400 Bad Request", {"error": "请选择非空且不超过 5 MB 的图片"})
+    if content_type not in CHAT_IMAGE_TYPES:
+        return response(start, "415 Unsupported Media Type", {"error": "请选择 PNG、JPG 或 WebP 图片"})
+    now = int(time.time())
+    upload_id = secrets.token_urlsafe(18)
+    db.execute("BEGIN IMMEDIATE")
+    db.execute("""DELETE FROM admin_chat_image_chunks WHERE upload_id IN
+                  (SELECT upload_id FROM admin_chat_image_uploads WHERE expires<=?)""", (now,))
+    db.execute("DELETE FROM admin_chat_image_uploads WHERE expires<=?", (now,))
+    db.execute("INSERT INTO admin_chat_image_uploads VALUES(?,?,?,?,?)",
+               (upload_id, auth["hash"], size, content_type, now + CHAT_IMAGE_UPLOAD_TTL))
+    return response(start, "200 OK", {"uploadId": upload_id, "chunkBytes": CHAT_IMAGE_CHUNK_BYTES})
+
+
+def chat_image_upload(db, auth, upload_id):
+    if not isinstance(upload_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{24}", upload_id):
+        raise ValueError("invalid chat image upload ID")
+    return db.execute("""SELECT * FROM admin_chat_image_uploads
+                         WHERE upload_id=? AND session_hash=? AND expires>?""",
+                      (upload_id, auth["hash"], int(time.time()))).fetchone()
+
+
+def upload_chat_image_chunk(environ, db, start, auth):
+    params = parse_qs(environ.get("QUERY_STRING", ""), max_num_fields=2)
+    upload_id = params.get("uploadId", [""])[0]
+    index = params.get("index", [""])[0]
+    length = int(environ.get("CONTENT_LENGTH") or "0")
+    if (not re.fullmatch(r"[0-9]{1,4}", index) or not 0 < length <= CHAT_IMAGE_CHUNK_BYTES
+            or environ.get("CONTENT_TYPE") != "application/octet-stream"):
+        raise ValueError("invalid chat image chunk")
+    data = environ["wsgi.input"].read(length)
+    db.execute("BEGIN IMMEDIATE")
+    upload = chat_image_upload(db, auth, upload_id)
+    if upload is None:
+        return response(start, "409 Conflict", {"error": "图片上传已失效，请重新发送"})
+    index = int(index)
+    if len(data) != length or length != min(CHAT_IMAGE_CHUNK_BYTES, upload["size"] - index * CHAT_IMAGE_CHUNK_BYTES):
+        raise ValueError("invalid chat image chunk length")
+    db.execute("INSERT OR REPLACE INTO admin_chat_image_chunks VALUES(?,?,?)", (upload_id, index, data))
+    return response(start, "200 OK", {"ok": True})
+
+
+def chat_image_dimensions(image, content_type):
+    if content_type != "image/webp":
+        return avatar_dimensions(image, content_type)
+    if (len(image) < 30 or image[:4] != b"RIFF" or image[8:12] != b"WEBP"
+            or int.from_bytes(image[4:8], "little") != len(image) - 8):
+        return ()
+    kind = image[12:16]
+    size = int.from_bytes(image[16:20], "little")
+    if 20 + size + size % 2 > len(image):
+        return ()
+    if kind == b"VP8X" and size == 10 and len(image) > 30:
+        return tuple(int.from_bytes(image[offset:offset + 3], "little") + 1 for offset in (24, 27))
+    if kind == b"VP8L" and size > 5 and image[20] == 0x2f:
+        bits = int.from_bytes(image[21:25], "little")
+        return (bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1
+    if kind == b"VP8 " and size > 10 and image[23:26] == b"\x9d\x01\x2a":
+        return tuple(side & 0x3fff for side in struct.unpack_from("<HH", image, 26))
+    return ()
+
+
+def chat_attachments(payload, text):
+    if "attachments" not in payload:
+        upload_id, position = payload.get("uploadId"), payload.get("imagePosition")
+        if position is None:
+            return text.strip(), [(upload_id, None)] if upload_id is not None else []
+        attachments = [{"uploadId": upload_id, "position": position}]
+    else:
+        attachments = payload["attachments"]
+    if not isinstance(attachments, list) or len(attachments) > CHAT_IMAGES_PER_MESSAGE:
+        raise ValueError("invalid chat attachments")
+    if not attachments:
+        return text.strip(), []
+
+    positions = []
+    seen = set()
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            raise ValueError("invalid chat attachment")
+        upload_id, position = attachment.get("uploadId"), attachment.get("position")
+        if (not isinstance(upload_id, str) or upload_id in seen or type(position) is not int
+                or not 0 <= position <= len(text) or (positions and position < positions[-1][1])):
+            raise ValueError("invalid chat attachment")
+        seen.add(upload_id)
+        positions.append((upload_id, position))
+
+    first, last = positions[0][1], positions[-1][1]
+    before = text[:first].lstrip()
+    removed = first - len(before)
+    return before + text[first:last] + text[last:].rstrip(), [
+        (upload_id, position - removed) for upload_id, position in positions
+    ]
+
+
+def send_chat_message(db, start, auth, payload):
     text, client_id = payload.get("text"), payload.get("clientId")
-    text = text.strip() if isinstance(text, str) else ""
-    if not 1 <= len(text) <= CHAT_MESSAGE_LIMIT:
+    username = auth["username"]
+    text, attachments = chat_attachments(payload, text if isinstance(text, str) else "")
+    if len(text) > CHAT_MESSAGE_LIMIT or (not text and not attachments):
         return response(start, "400 Bad Request", {"error": "请输入 1 至 500 个字符"})
     if not isinstance(client_id, str) or not re.fullmatch(r"[0-9a-f]{32}", client_id):
         raise ValueError("invalid chat message ID")
 
-    db.execute("""INSERT INTO admin_chat_messages(username, client_id, text, sent_at) VALUES(?,?,?,?)
-                  ON CONFLICT(username, client_id) DO NOTHING""", (username, client_id, text, int(time.time())))
-    row = db.execute("SELECT * FROM admin_chat_messages WHERE username=? AND client_id=?", (username, client_id)).fetchone()
+    db.execute("BEGIN IMMEDIATE")
+    query = "SELECT * FROM admin_chat_messages WHERE username=? AND client_id=?"
+    row = db.execute(query, (username, client_id)).fetchone()
+    if row is not None:
+        images = chat_images(db, [row["id"]])
+        return response(start, "200 OK", chat_message(row, username, images.get(row["id"], ())))
+
+    images_to_save = []
+    for upload_id, position in attachments:
+        upload = chat_image_upload(db, auth, upload_id)
+        if upload is None:
+            return response(start, "409 Conflict", {"error": "图片上传已失效，请重新发送"})
+        parts = db.execute("SELECT data FROM admin_chat_image_chunks WHERE upload_id=? ORDER BY idx", (upload_id,))
+        image = b"".join(part["data"] for part in parts)
+        if len(image) != upload["size"]:
+            return response(start, "409 Conflict", {"error": "图片上传不完整，请重新发送"})
+        dimensions = chat_image_dimensions(image, upload["content_type"])
+        if not dimensions or not all(0 < side <= 8192 for side in dimensions) or dimensions[0] * dimensions[1] > 32_000_000:
+            return response(start, "400 Bad Request", {"error": "图片格式无效或分辨率过高，请重新选择"})
+        images_to_save.append((upload_id, upload["content_type"], *dimensions, image, position))
+
+    message_id = db.execute("INSERT INTO admin_chat_messages(username, client_id, text, sent_at) VALUES(?,?,?,?)",
+                            (username, client_id, text, int(time.time()))).lastrowid
+    for ordinal, (upload_id, *image_data) in enumerate(images_to_save):
+        db.execute("""INSERT INTO admin_chat_images(message_id, ordinal, content_type, width, height, image, text_position)
+                      VALUES(?,?,?,?,?,?,?)""", (message_id, ordinal, *image_data))
+        db.execute("DELETE FROM admin_chat_image_chunks WHERE upload_id=?", (upload_id,))
+        db.execute("DELETE FROM admin_chat_image_uploads WHERE upload_id=?", (upload_id,))
+    row = db.execute(query, (username, client_id)).fetchone()
+    images = chat_images(db, [message_id])
     db.commit()
-    return response(start, "200 OK", chat_message(row, username))
+    return response(start, "200 OK", chat_message(row, username, images.get(message_id, ())))
+
+
+def serve_chat_image(db, start, message_id, ordinal):
+    if message_id < 2**63:
+        row = db.execute("SELECT content_type, image FROM admin_chat_images WHERE message_id=? AND ordinal=?",
+                         (message_id, ordinal)).fetchone()
+        if row is not None:
+            return response(start, "200 OK", row["image"], row["content_type"])
+    return response(start, "404 Not Found", {"error": "图片不存在"})
 
 
 def oss_avatar(db, username, storage):
@@ -1309,6 +1494,8 @@ def dispatch(environ, start):
         if method == "POST":
             if path == "/api/students/import":
                 return import_students(environ, db, start)
+            if path == "/api/chat/images/chunk":
+                return upload_chat_image_chunk(environ, db, start, auth)
             payload = body_json(environ)
             if path == "/api/students/import/start":
                 return import_start(db, start, payload)
@@ -1317,7 +1504,9 @@ def dispatch(environ, start):
             if path == "/api/students/import/finish":
                 return import_finish(db, start, payload)
             if path == "/api/chat/messages":
-                return send_chat_message(db, start, auth["username"], payload)
+                return send_chat_message(db, start, auth, payload)
+            if path == "/api/chat/images/start":
+                return start_chat_image_upload(db, start, auth, payload)
             if path == "/api/users/role":
                 return update_user_role(db, start, auth, payload)
             if path == "/api/students":
@@ -1351,6 +1540,8 @@ def dispatch(environ, start):
         if path == "/api/chat/messages" and method == "GET":
             direction, cursor = chat_cursor(environ.get("QUERY_STRING", ""))
             return response(start, "200 OK", chat_page(db, auth["username"], direction, cursor))
+        if method == "GET" and (match := re.fullmatch(r"/api/chat/images/([0-9]{1,19})(?:/([0-9]{1,2}))?", path)):
+            return serve_chat_image(db, start, int(match[1]), int(match[2] or "0"))
         if path in ("/api/subscription", "/api/state") and method == "GET":
             return response(start, "200 OK", subscription_state(db))
         if path == "/api/usage" and method == "GET":

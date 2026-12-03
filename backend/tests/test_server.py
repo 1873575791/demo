@@ -433,8 +433,8 @@ class ConsoleTests(unittest.TestCase):
                 self.assertEqual(event["type"], "websocket.send")
                 return json.loads(event["text"])["messages"]
 
-            async def post(text, client_id):
-                body = json.dumps({"text": text, "clientId": client_id}).encode()
+            async def post(text, client_id, **attachment):
+                body = json.dumps({"text": text, "clientId": client_id, **attachment}).encode()
                 send = AsyncMock()
                 await app({"type": "http", "path": http_path, "method": "POST"},
                           AsyncMock(return_value={"type": "http.request", "body": body}), send)
@@ -445,13 +445,42 @@ class ConsoleTests(unittest.TestCase):
             await post("第一条", "a" * 32)
             first = (await read_page(outgoing))[0]
             self.assertEqual(first["text"], "第一条")
+            images = [png_pixel(b"\x10\x20\x30"), png_pixel(b"\x40\x50\x60")]
+            attachments = []
+            for image in images:
+                started = self.call("/api/chat/images/start", "POST", {
+                    "size": len(image), "contentType": "image/png",
+                }, csrf=profile["csrf"])
+                upload_id = json.loads(started["body"])["uploadId"]
+                attachments.append({"uploadId": upload_id, "position": 0})
+            payload = {"text": "", "clientId": "d" * 32, "attachments": attachments}
+            for index, (image, attachment) in enumerate(zip(images, attachments)):
+                chunk = self.call("/api/chat/images/chunk", "POST", raw=image, content_type="application/octet-stream",
+                                  query=f"uploadId={attachment['uploadId']}&index=0", csrf=profile["csrf"])
+                self.assertEqual(chunk["status"], 200)
+                if index == 0:
+                    self.assertEqual(self.call(http_path, "POST", payload, csrf=profile["csrf"])["status"], 409)
+                    history = self.call(http_path, query=f"after={first['id']}")
+                    self.assertEqual(json.loads(history["body"]), {"messages": [], "hasMore": False})
+            await post("", "d" * 32, attachments=attachments)
+            picture = (await read_page(outgoing))[0]
+            self.assertEqual(picture["text"], "")
+            url = f"/api/chat/images/{picture['id']}"
+            self.assertEqual(picture["images"], [
+                {"url": url, "width": 1, "height": 1, "position": 0},
+                {"url": url + "/1", "width": 1, "height": 1, "position": 0},
+            ])
+            self.assertEqual(json.loads(self.call(http_path, "POST", payload, csrf=profile["csrf"])["body"]), picture)
+            history = self.call(http_path, query=f"after={first['id']}")
+            self.assertEqual(json.loads(history["body"]), {"messages": [picture], "hasMore": False})
+            self.assertEqual([self.call(item["url"])["body"] for item in picture["images"]], images)
             await incoming.put({"type": "websocket.disconnect"})
             await asyncio.wait_for(connection, timeout=1)
 
             await post("第二条", "b" * 32)
             await post("第三条", "c" * 32)
             with patch.object(server, "CHAT_PAGE_SIZE", 1):
-                incoming, outgoing, connection = await socket(f"after={first['id']}".encode())
+                incoming, outgoing, connection = await socket(f"after={picture['id']}".encode())
                 self.assertEqual((await read_page(outgoing))[0]["text"], "第二条")
                 self.assertEqual((await read_page(outgoing))[0]["text"], "第三条")
                 await incoming.put({"type": "websocket.disconnect"})
@@ -460,6 +489,69 @@ class ConsoleTests(unittest.TestCase):
         adapter = SimpleNamespace(WSGIMiddleware=lambda application: http_adapter)
         with patch.dict("sys.modules", {"a2wsgi": adapter}):
             asyncio.run(exercise(server.create_asgi_app()))
+
+    def test_chat_image_chunks_are_scoped_and_published_once(self):
+        profile = self.login()
+        other_login = self.call("/api/session", "POST", {"username": server.ADMIN_USERNAME, "password": self.password})
+        other_cookie = other_login["headers"]["Set-Cookie"].split(";")[0]
+        other_csrf = json.loads(other_login["body"])["csrf"]
+        png = png_pixel(b"\x10\x20\x30")
+        note = b"Comment\0" + b"a" * 4096
+        image = png[:33] + struct.pack(">I", len(note)) + b"tEXt" + note + struct.pack(">I", zlib.crc32(b"tEXt" + note)) + png[33:]
+        upload = self.call("/api/chat/images/start", "POST", {
+            "size": len(image), "contentType": "image/png",
+        }, csrf=profile["csrf"])
+        self.assertEqual(upload["status"], 200)
+        upload_id = json.loads(upload["body"])["uploadId"]
+        path = "/api/chat/messages"
+        payload = {"text": " 截图📌说明 ", "clientId": "a" * 32, "uploadId": upload_id, "imagePosition": 4}
+        self.assertEqual(self.call(path, "POST", payload, csrf=profile["csrf"])["status"], 409)
+        self.assertEqual(self.call(path, "POST", payload, cookie=other_cookie, csrf=other_csrf)["status"], 409)
+
+        def chunk(index, data, csrf=profile["csrf"], cookie=None):
+            return self.call("/api/chat/images/chunk", "POST", raw=data, content_type="application/octet-stream",
+                             query=f"uploadId={upload_id}&index={index}", csrf=csrf, cookie=cookie)["status"]
+
+        self.assertEqual(chunk(0, image[:4097]), 400)
+        self.assertEqual(chunk(0, image[:4096], csrf=None), 403)
+        self.assertEqual(chunk(0, image[:4096], csrf=other_csrf, cookie=other_cookie), 409)
+        self.assertEqual(chunk(1, image[4096:]), 200)
+        self.assertEqual(chunk(0, image[:4096]), 200)
+        self.assertEqual(chunk(0, image[:4096]), 200)
+        sent = self.call(path, "POST", payload, csrf=profile["csrf"])
+        self.assertEqual(sent["status"], 200)
+        message = json.loads(sent["body"])
+        self.assertEqual(message["text"], "截图📌说明")
+        self.assertEqual(message["image"]["position"], 3)
+        self.assertEqual(self.call(path, "POST", payload, csrf=profile["csrf"])["body"], sent["body"])
+        self.assertEqual(chunk(0, image[:4096]), 409)
+
+        server.initialize()
+        self.assertEqual(json.loads(self.call(path)["body"]), {"messages": [message], "hasMore": False})
+        url = message["image"]["url"]
+        self.assertEqual(self.call(url, cookie="")["status"], 401)
+        downloaded = self.call(url, cookie=other_cookie)
+        self.assertEqual(downloaded["headers"]["Content-Type"], "image/png")
+        self.assertEqual(downloaded["body"], image)
+        with server.connect() as db:
+            db.execute("INSERT OR REPLACE INTO user_roles VALUES(?, 'teacher')", (server.ADMIN_USERNAME,))
+        self.assertEqual(self.call(url)["status"], 403)
+
+    def test_chat_image_migration_preserves_single_image_history_and_urls(self):
+        self.login()
+        image = png_pixel(b"\x10\x20\x30")
+        with server.connect() as db:
+            db.execute("DROP TABLE admin_chat_images")
+            db.execute("""CREATE TABLE admin_chat_images (
+                message_id INTEGER PRIMARY KEY, content_type TEXT NOT NULL,
+                width INTEGER NOT NULL, height INTEGER NOT NULL, image BLOB NOT NULL, text_position INTEGER)""")
+            db.execute("INSERT INTO admin_chat_messages VALUES(1, ?, ?, '前后', 1)", (server.ADMIN_USERNAME, "a" * 32))
+            db.execute("INSERT INTO admin_chat_images VALUES(1, 'image/png', 1, 1, ?, 1)", (image,))
+        server.initialize()
+        server.initialize()
+        message = json.loads(self.call("/api/chat/messages")["body"])["messages"][0]
+        self.assertEqual(message["image"], {"url": "/api/chat/images/1", "width": 1, "height": 1, "position": 1})
+        self.assertEqual(self.call(message["image"]["url"])["body"], image)
 
     def test_avatar_replacement_is_persistent_and_scoped_to_the_signed_in_admin(self):
         path = "/api/user/avatar"
