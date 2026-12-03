@@ -96,40 +96,11 @@ test("switches class rosters and assigns an imported file to the selected class"
       { id: 3, name: "王五", className: "一班" },
     ],
   };
-  const uploads = new Map();
-  global.fetch = jest.fn(async (path, options) => {
+  const importPath = `/api/students/import?${new URLSearchParams({ className: "二班" })}`;
+  global.fetch = jest.fn(async (path) => {
     if (path === "/api/students") return { ok: true, json: async () => roster };
-    const payload = JSON.parse(options.body);
-    if (path === "/api/students/import/start") {
-      const chunks = Math.ceil(payload.size / 2880);
-      uploads.set("upload-1", { chunks, parts: new Set() });
-      return {
-        ok: true,
-        json: async () => ({ uploadId: "upload-1", chunks, chunkBytes: 2880 }),
-      };
-    }
-    if (path === "/api/students/import/chunk") {
-      const upload = uploads.get(payload.uploadId);
-      upload.parts.add(payload.index);
-      return {
-        ok: true,
-        json: async () => ({
-          received: upload.parts.size,
-          total: upload.chunks,
-        }),
-      };
-    }
-    if (path === "/api/students/import/finish") {
-      const upload = uploads.get(payload.uploadId);
-      return upload.parts.size === upload.chunks
-        ? { ok: true, json: async () => ({ count: 1, alreadyImported: false }) }
-        : {
-            ok: false,
-            status: 400,
-            json: async () => ({ error: "表格分片不完整，请重新导入" }),
-          };
-    }
-    return { ok: true, json: async () => ({}) };
+    expect(path).toBe(importPath);
+    return { ok: true, json: async () => ({ count: 1, alreadyImported: false }) };
   });
   open();
   expect(
@@ -171,47 +142,53 @@ test("switches class rosters and assigns an imported file to the selected class"
       "true",
     ),
   );
-  expect(global.fetch).toHaveBeenCalledWith(
-    "/api/students/import/finish",
+  expect(global.fetch.mock.calls.filter(([, options]) => options.method === "POST")).toEqual([[
+    importPath,
     expect.objectContaining({
       method: "POST",
-      body: JSON.stringify({ uploadId: "upload-1" }),
-      headers: expect.objectContaining({ "X-CSRF-Token": "test-csrf" }),
+      body: expect.objectContaining({ size: file.size }),
+      headers: expect.objectContaining({ "Content-Type": "text/csv", "X-CSRF-Token": "test-csrf" }),
     }),
-  );
-  // Every write must stay under the production gateway's 4 KB body cap.
-  for (const [, options] of global.fetch.mock.calls) {
-    if (options?.method === "POST") {
-      expect(options.body.length).toBeLessThanOrEqual(4096);
-    }
-  }
+  ]]);
 });
 
-test("splits large rosters into gateway-safe chunks and completes the import", async () => {
+test.each([true, false])("splits large rosters into gateway-safe chunks (binary support: %s)", async (binary) => {
   const roster = { classes: ["一班"], students: [] };
   const lines = ["姓名"];
   for (let i = 0; i < 1200; i += 1)
     lines.push(`学生${String(i).padStart(4, "0")}`);
   const received = new Set();
+  const chunkBytes = binary ? 4096 : 2880;
   let chunks = 0;
   global.fetch = jest.fn(async (path, options) => {
     if (path === "/api/students") return { ok: true, json: async () => roster };
-    const payload = JSON.parse(options.body);
     if (path === "/api/students/import/start") {
-      chunks = Math.ceil(payload.size / 2880);
+      const payload = JSON.parse(options.body);
+      expect(payload.binary).toBe(true);
+      chunks = Math.ceil(payload.size / chunkBytes);
       return {
         ok: true,
-        json: async () => ({ uploadId: "big", chunks, chunkBytes: 2880 }),
+        json: async () => ({ uploadId: "big", chunks, chunkBytes, ...(binary && { binary: true }) }),
       };
     }
-    if (path === "/api/students/import/chunk") {
-      expect(options.body.length).toBeLessThanOrEqual(4096);
-      received.add(payload.index);
+    if (path.startsWith("/api/students/import/chunk")) {
+      if (binary) {
+        const params = new URL(path, "https://console.example").searchParams;
+        expect(params.get("uploadId")).toBe("big");
+        expect(options.body.type).toBe("application/octet-stream");
+        expect(options.body.size).toBeLessThanOrEqual(4096);
+        received.add(Number(params.get("index")));
+      } else {
+        expect(options.body.length).toBeLessThanOrEqual(4096);
+        received.add(JSON.parse(options.body).index);
+      }
       return {
         ok: true,
         json: async () => ({ received: received.size, total: chunks }),
       };
     }
+    expect(path).toBe("/api/students/import/finish");
+    expect(received.size).toBe(chunks);
     return {
       ok: true,
       json: async () => ({ count: 1200, alreadyImported: false }),

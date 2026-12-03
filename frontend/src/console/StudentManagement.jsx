@@ -19,8 +19,8 @@ import { useAppMessage } from "./MessageProvider";
 const XLSX_TYPE =
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const MAX_FILE_SIZE = 1024 * 1024;
-// The production gateway rejects request bodies over 4 KB, so files upload as
-// base64 chunks whose JSON envelope stays below that cap.
+// The gateway limits request bodies to 4 KiB. Older servers accept JSON chunks.
+const GATEWAY_BODY_BYTES = 4096;
 const CHUNK_BYTES = 2880;
 const UPLOAD_CONCURRENCY = 6;
 const tabKey = (name) => `class:${name}`;
@@ -31,13 +31,10 @@ function spreadsheetType(name) {
   return null;
 }
 
-async function sendChunk(payload, csrf) {
+async function sendChunk(path, options) {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await request("/api/students/import/chunk", {
-        data: payload,
-        csrf,
-      });
+      return await request(path, options);
     } catch (error) {
       if (attempt >= 2 || (error.status && error.status < 500)) throw error;
     }
@@ -58,31 +55,52 @@ async function readBytes(file) {
 }
 
 async function uploadRoster(file, className, csrf, onProgress) {
-  const bytes = await readBytes(file);
-  const kind = spreadsheetType(file.name) === XLSX_TYPE ? "xlsx" : "csv";
+  const contentType = spreadsheetType(file.name);
+  if (file.size <= GATEWAY_BODY_BYTES) {
+    const query = new URLSearchParams({ className });
+    try {
+      return await request(`/api/students/import?${query}`, {
+        file: file.slice(0, file.size, contentType),
+        csrf,
+      });
+    } catch (error) {
+      if (error.status !== 413) throw error;
+    }
+  }
+
+  const kind = contentType === XLSX_TYPE ? "xlsx" : "csv";
   const session = await request("/api/students/import/start", {
-    data: { className, size: bytes.length, kind },
+    data: { className, size: file.size, kind, binary: true },
     csrf,
   });
+  const bytes = session.binary ? null : await readBytes(file);
   const chunkBytes = session.chunkBytes || CHUNK_BYTES;
-  const queue = Array.from({ length: session.chunks }, (_, index) => index);
+  const path = "/api/students/import/chunk";
+  let next = 0;
   let received = 0;
+  let failed = false;
   async function worker() {
-    while (queue.length) {
-      const index = queue.shift();
-      const slice = bytes.subarray(
-        index * chunkBytes,
-        (index + 1) * chunkBytes,
-      );
-      let binary = "";
-      for (let i = 0; i < slice.length; i += 1)
-        binary += String.fromCharCode(slice[i]);
-      await sendChunk(
-        { uploadId: session.uploadId, index, data: btoa(binary) },
-        csrf,
-      );
+    while (!failed && next < session.chunks) {
+      const index = next++;
+      const offset = index * chunkBytes;
+      try {
+        if (session.binary) {
+          const query = new URLSearchParams({ uploadId: session.uploadId, index });
+          const chunk = file.slice(offset, offset + chunkBytes, "application/octet-stream");
+          await sendChunk(`${path}?${query}`, { file: chunk, csrf });
+        } else {
+          const chunk = bytes.subarray(offset, offset + chunkBytes);
+          await sendChunk(path, {
+            data: { uploadId: session.uploadId, index, data: btoa(String.fromCharCode(...chunk)) },
+            csrf,
+          });
+        }
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
       received += 1;
-      onProgress(Math.round((received / session.chunks) * 100));
+      if (!failed) onProgress(Math.round((received / session.chunks) * 100));
     }
   }
   await Promise.all(

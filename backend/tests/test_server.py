@@ -12,6 +12,7 @@ import unittest
 import zipfile
 import zlib
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlencode
@@ -60,17 +61,19 @@ class ConsoleTests(unittest.TestCase):
         self.temp.cleanup()
 
     def call(self, path, method="GET", data=None, origin="https://console.example", csrf=None, cookie=None,
-             raw=None, content_type="application/json", query=""):
+             raw=None, content_type="application/json", query="", handler=server.application, if_none_match=None):
         body = raw if raw is not None else json.dumps(data or {}).encode()
         env = {"PATH_INFO": path, "QUERY_STRING": query, "REQUEST_METHOD": method, "CONTENT_LENGTH": str(len(body)),
                "CONTENT_TYPE": content_type, "wsgi.input": io.BytesIO(body),
                "HTTP_ORIGIN": origin, "REMOTE_ADDR": "127.0.0.1", "HTTP_COOKIE": self.cookie if cookie is None else cookie}
         if csrf:
             env["HTTP_X_CSRF_TOKEN"] = csrf
+        if if_none_match is not None:
+            env["HTTP_IF_NONE_MATCH"] = if_none_match
         result = {}
         def start(status, headers):
             result.update(status=int(status.split()[0]), headers=dict(headers))
-        result["body"] = b"".join(server.application(env, start))
+        result["body"] = b"".join(handler(env, start))
         return result
 
     def login(self):
@@ -329,6 +332,31 @@ class ConsoleTests(unittest.TestCase):
                                               csrf=teacher_csrf, cookie=teacher_cookie)["body"]),
                          {"count": 1, "alreadyImported": False})
 
+    def test_binary_roster_chunks_fit_gateway_and_can_be_retried(self):
+        csrf = self.login()["csrf"]
+        self.call("/api/students/classes", "POST", {"name": "一班"}, csrf=csrf)
+        content = ("姓名\n" + "".join(f"学生{i:04d}\n" for i in range(400))).encode()
+        started = self.call("/api/students/import/start", "POST", {
+            "className": "一班", "size": len(content), "kind": "csv", "binary": True,
+        }, csrf=csrf)
+        upload = json.loads(started["body"])
+        self.assertTrue(upload["binary"])
+        self.assertEqual(upload["chunkBytes"], 4096)
+        self.assertEqual(upload["chunks"], 2)
+
+        def send(index, part):
+            return self.call("/api/students/import/chunk", "POST", csrf=csrf, raw=part,
+                             content_type="application/octet-stream",
+                             query=urlencode({"uploadId": upload["uploadId"], "index": index}))
+
+        self.assertEqual(send(0, content[:4097])["status"], 400)
+        self.assertEqual(send(1, content[4096:])["status"], 200)
+        for _ in range(2):
+            self.assertEqual(json.loads(send(0, content[:4096])["body"]), {"ok": True})
+        result = self.call("/api/students/import/finish", "POST", {"uploadId": upload["uploadId"]}, csrf=csrf)
+        self.assertEqual(json.loads(result["body"]), {"count": 400, "alreadyImported": False})
+        self.assertEqual(send(0, content[:4096])["status"], 400)
+
     def test_cookie_security_flags(self):
         r = self.call("/api/session", "POST", {"username": server.ADMIN_USERNAME, "password": self.password})
         for flag in ["HttpOnly", "SameSite=Strict", "Secure", "Max-Age=14400"]:
@@ -533,9 +561,16 @@ class ConsoleTests(unittest.TestCase):
         downloaded = self.call(url, cookie=other_cookie)
         self.assertEqual(downloaded["headers"]["Content-Type"], "image/png")
         self.assertEqual(downloaded["body"], image)
+        etag = downloaded["headers"]["ETag"]
+        unchanged = self.call(url, cookie=other_cookie, if_none_match='"other", W/' + etag)
+        self.assertEqual(unchanged["status"], 304)
+        self.assertEqual(unchanged["body"], b"")
+        self.assertEqual(unchanged["headers"]["Cache-Control"], "private, no-cache")
+        self.assertEqual(unchanged["headers"]["Vary"], "Cookie")
+        self.assertEqual(self.call(url, cookie="", if_none_match=etag)["status"], 401)
         with server.connect() as db:
             db.execute("INSERT OR REPLACE INTO user_roles VALUES(?, 'teacher')", (server.ADMIN_USERNAME,))
-        self.assertEqual(self.call(url)["status"], 403)
+        self.assertEqual(self.call(url, if_none_match=etag)["status"], 403)
 
     def test_chat_image_migration_preserves_single_image_history_and_urls(self):
         self.login()
@@ -551,7 +586,10 @@ class ConsoleTests(unittest.TestCase):
         server.initialize()
         message = json.loads(self.call("/api/chat/messages")["body"])["messages"][0]
         self.assertEqual(message["image"], {"url": "/api/chat/images/1", "width": 1, "height": 1, "position": 1})
-        self.assertEqual(self.call(message["image"]["url"])["body"], image)
+        url = message["image"]["url"]
+        downloaded = self.call(url)
+        self.assertEqual(downloaded["body"], image)
+        self.assertEqual(self.call(url, if_none_match=downloaded["headers"]["ETag"])["status"], 304)
 
     def test_avatar_replacement_is_persistent_and_scoped_to_the_signed_in_admin(self):
         path = "/api/user/avatar"
@@ -578,11 +616,15 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call(path, "POST", raw=oversized, **jpeg_upload)["status"], 400)
 
         created = json.loads(self.call(path, "POST", raw=first_image, **upload)["body"])
-        self.assertEqual(self.call(path)["headers"]["Content-Type"], "image/png")
+        first = self.call(path)
+        self.assertEqual(first["headers"]["Content-Type"], "image/png")
+        old_etag = first["headers"]["ETag"]
+        self.assertEqual(self.call(path, if_none_match=old_etag)["status"], 304)
         updated = json.loads(self.call(path, "POST", raw=replacement, **jpeg_upload)["body"])
         self.assertNotEqual(created["avatarUrl"], updated["avatarUrl"])
-        self.assertEqual(self.call(path)["headers"]["Content-Type"], "image/jpeg")
-        self.assertEqual(self.call(path)["body"], replacement)
+        refreshed = self.call(path, if_none_match=old_etag)
+        self.assertEqual(refreshed["headers"]["Content-Type"], "image/jpeg")
+        self.assertEqual(refreshed["body"], replacement)
         server.initialize()
         self.assertEqual(self.login()["avatarUrl"], updated["avatarUrl"])
 
@@ -595,7 +637,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call(path, cookie=second_cookie)["status"], 404)
         self.assertEqual(self.call(path, "POST", raw=first_image, cookie=second_cookie,
                                    csrf=second["csrf"], content_type="image/png")["status"], 200)
-        self.assertEqual(self.call(path, cookie=second_cookie)["body"], first_image)
+        self.assertEqual(self.call(path, cookie=second_cookie, if_none_match=old_etag)["body"], first_image)
         self.assertEqual(self.call(path)["body"], replacement)
 
     def test_oss_upload_checks_session_and_keeps_existing_avatar_until_confirmation(self):
@@ -621,7 +663,8 @@ class ConsoleTests(unittest.TestCase):
             if method == "DELETE":
                 objects.pop(key, None)
 
-        with patch.dict(os.environ, config), patch.object(server.OssAvatarStorage, "object_request", side_effect=object_request):
+        with patch.dict(os.environ, config), \
+             patch.object(server.OssAvatarStorage, "object_request", side_effect=object_request) as oss_request:
             origin = "https://avatars.example.test"
             csp = self.call("/login")["headers"]["Content-Security-Policy"]
             self.assertIn(f"connect-src 'self' {origin};", csp)
@@ -656,7 +699,11 @@ class ConsoleTests(unittest.TestCase):
             updated = self.call(path + "/complete", "POST", complete, csrf=profile["csrf"])
             self.assertEqual(updated["status"], 200)
             self.assertNotEqual(json.loads(updated["body"])["avatarUrl"], original)
-            self.assertEqual(self.call(path)["body"], avatar)
+            downloaded = self.call(path)
+            self.assertEqual(downloaded["body"], avatar)
+            oss_request.reset_mock()
+            self.assertEqual(self.call(path, if_none_match=downloaded["headers"]["ETag"])["status"], 304)
+            oss_request.assert_not_called()
             self.assertEqual(self.call(path + "/complete", "POST", complete, csrf=profile["csrf"])["body"], updated["body"])
 
             replacement = png_pixel(b"\xaa\xbb\xcc")
@@ -699,14 +746,23 @@ class ConsoleTests(unittest.TestCase):
             {"name": "user>>>fixture-xray>>>traffic>>>uplink", "value": "1024"},
             {"name": "user>>>fixture-xray>>>traffic>>>downlink", "value": "2048"},
         ]}
-        xray_results = [subprocess.CompletedProcess([], 0, stdout=json.dumps(data).encode())
-                        for data in (xray_online, xray_traffic)]
+        concurrent_reads = Barrier(4, timeout=3)
+
+        def read_hysteria(endpoint, path, secret):
+            concurrent_reads.wait()
+            return {
+                "/online": {"fixture-hy2": 2, "other": 99},
+                "/traffic": {"fixture-hy2": {"tx": 512, "rx": 4096}, "other": {"tx": 9999, "rx": 0}},
+            }[path]
+
+        def run_xray(args, **kwargs):
+            concurrent_reads.wait()
+            data = {"statsonline": xray_online, "statsquery": xray_traffic}[args[2]]
+            return subprocess.CompletedProcess([], 0, stdout=json.dumps(data).encode())
+
         with patch.dict(os.environ, node_env), \
-             patch.object(server, "hysteria_stats", side_effect=[
-                 {"fixture-hy2": 2, "other": 99},
-                 {"fixture-hy2": {"tx": 512, "rx": 4096}, "other": {"tx": 9999, "rx": 0}},
-             ]) as hysteria, \
-             patch.object(server.subprocess, "run", side_effect=xray_results) as xray:
+             patch.object(server, "hysteria_stats", side_effect=read_hysteria) as hysteria, \
+             patch.object(server.subprocess, "run", side_effect=run_xray) as xray:
             result = self.call("/api/usage")
 
         self.assertEqual(result["status"], 200)
@@ -714,7 +770,7 @@ class ConsoleTests(unittest.TestCase):
             {"protocol": "hysteria2", "onlineCount": 2, "uploadBytes": 512, "downloadBytes": 4096},
             {"protocol": "xray", "onlineCount": 0, "uploadBytes": 1024, "downloadBytes": 2048},
         ])
-        self.assertEqual([call.args[1] for call in hysteria.call_args_list], ["/online", "/traffic"])
+        self.assertCountEqual([call.args[1] for call in hysteria.call_args_list], ["/online", "/traffic"])
         self.assertTrue(all("-reset" not in call.args[0] for call in xray.call_args_list))
         self.assertNotIn(b"fixture-secret", result["body"])
 
@@ -724,7 +780,7 @@ class ConsoleTests(unittest.TestCase):
             "VPN_HY2_STATS_URL": "http://127.0.0.1:9999",
             "VPN_HY2_STATS_ID": "fixture-hy2",
             "VPN_HY2_STATS_SECRET": "fixture-secret",
-        }), patch.object(server, "hysteria_stats", side_effect=[{}, None]):
+        }), patch.object(server, "hysteria_stats", side_effect=lambda _, path, __: {} if path == "/online" else None):
             result = self.call("/api/usage")
         self.assertEqual(json.loads(result["body"])["sources"], [
             {"protocol": "hysteria2", "onlineCount": 0, "uploadBytes": None, "downloadBytes": None},
@@ -736,9 +792,9 @@ class ConsoleTests(unittest.TestCase):
             "VPN_HY2_STATS_URL": "http://127.0.0.1:9999",
             "VPN_HY2_STATS_ID": "shared-id",
             "VPN_HY2_STATS_SECRET": "fixture-secret",
-        }), patch.object(server, "hysteria_stats", side_effect=[
-            {"shared-id": 2}, {"shared-id": {"tx": 1024, "rx": 2048}},
-        ]):
+        }), patch.object(server, "hysteria_stats", side_effect=lambda _, path, __: {
+            "/online": {"shared-id": 2}, "/traffic": {"shared-id": {"tx": 1024, "rx": 2048}},
+        }[path]):
             body = json.loads(self.call("/api/usage")["body"])
         self.assertEqual(len(body["devices"]), 1)
         body["devices"][0].pop("deviceId")
@@ -795,10 +851,10 @@ class ConsoleTests(unittest.TestCase):
     def test_hysteria_device_traffic_keeps_offline_totals_and_handles_shared_identity(self):
         (self.root / "runtime" / "usage-devices.json").write_text(json.dumps({"hysteria2": {"phone-id": "手机"}}))
         traffic = {"phone-id": {"tx": 0, "rx": 2048}}
+        online_counts = iter(({}, {"phone-id": 2}, None))
         with patch.dict(os.environ, {"VPN_HY2_STATS_URL": "http://127.0.0.1:9999", "VPN_HY2_STATS_SECRET": "fixture",
-                                     "VPN_HY2_STATS_ID": ""}), patch.object(server, "hysteria_stats", side_effect=[
-            {}, traffic, {"phone-id": 2}, traffic, None, traffic,
-        ]):
+                                     "VPN_HY2_STATS_ID": ""}), patch.object(server, "hysteria_stats",
+            side_effect=lambda _, path, __: next(online_counts) if path == "/online" else traffic):
             offline, shared, unavailable = [server.subscription_usage()["devices"][0] for _ in range(3)]
 
         self.assertEqual(offline["deviceId"], shared["deviceId"])
@@ -806,6 +862,43 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual((shared["online"], shared["uploadBytes"], shared["downloadBytes"]), (True, None, None))
         self.assertEqual((unavailable["online"], unavailable["uploadBytes"], unavailable["downloadBytes"]),
                          (None, 0, 2048))
+
+    def test_usage_http_and_websocket_share_a_snapshot(self):
+        self.login()
+
+        def middleware(application):
+            async def serve(scope, receive, send):
+                reply = await asyncio.to_thread(self.call, scope["path"], cookie=scope["cookie"], handler=application)
+                await send(reply)
+            return serve
+
+        async def exercise(app):
+            async def http(cookie):
+                send = AsyncMock()
+                await app({"type": "http", "path": "/api/usage", "cookie": cookie}, None, send)
+                return send.await_args.args[0]
+
+            async def socket():
+                headers = [(b"origin", b"https://console.example"), (b"cookie", self.cookie.encode())]
+                receive = AsyncMock(side_effect=[{"type": "websocket.connect"}, {"type": "websocket.disconnect"}])
+                send = AsyncMock()
+                await app({"type": "websocket", "path": "/api/usage/ws", "headers": headers}, receive, send)
+                self.assertEqual(send.await_args_list[0].args[0], {"type": "websocket.accept"})
+                return send.await_args_list[1].args[0]["text"]
+
+            reply, message = await asyncio.gather(http(self.cookie), socket())
+            self.assertEqual(reply["status"], 200)
+            self.assertEqual(json.loads(reply["body"]), {"observedAt": 1})
+            self.assertEqual(json.loads(message), {"observedAt": 1})
+            self.assertEqual((await http(""))["status"], 401)
+            with patch.object(server, "USAGE_INTERVAL", 0):
+                self.assertEqual(json.loads((await http(self.cookie))["body"]), {"observedAt": 2})
+
+        adapter = SimpleNamespace(WSGIMiddleware=middleware)
+        with patch.dict("sys.modules", {"a2wsgi": adapter}), \
+             patch.object(server, "subscription_usage", side_effect=[{"observedAt": 1}, {"observedAt": 2}]) as usage:
+            asyncio.run(exercise(server.create_asgi_app()))
+        self.assertEqual(usage.call_count, 2)
 
     def test_usage_socket_checks_origin_and_stops_pushing_after_logout(self):
         profile = self.login()
