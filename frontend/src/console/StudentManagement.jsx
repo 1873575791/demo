@@ -244,6 +244,8 @@ export default function StudentManagement({ csrf, onSessionExpired }) {
   const roster = useCollection("/api/students", null, onSessionExpired);
   const [selected, setSelected] = useState(null);
   const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   const [editor, setEditor] = useState(null);
   const classes = roster.items?.classes ?? [];
   const hasClasses = classes.length > 0;
@@ -260,10 +262,14 @@ export default function StudentManagement({ csrf, onSessionExpired }) {
   const visibleStudents = classStudents.filter(({ name }) =>
     name.toLowerCase().includes(keyword),
   );
+  // Keep the current page inside the range after deletes or filtering.
+  const pageCount = Math.max(1, Math.ceil(visibleStudents.length / pageSize));
+  const current = Math.min(page, pageCount);
 
   function saved(className, text, type = "success") {
     setSelected(className);
     setSearch("");
+    setPage(1);
     setEditor(null);
     message[type](text);
     roster.retry();
@@ -317,7 +323,10 @@ export default function StudentManagement({ csrf, onSessionExpired }) {
             aria-label="按姓名搜索"
             placeholder="按姓名搜索"
             value={search}
-            onChange={(event) => setSearch(event.target.value)}
+            onChange={(event) => {
+              setSearch(event.target.value);
+              setPage(1);
+            }}
           />
         </Form>
       ) : (
@@ -334,7 +343,20 @@ export default function StudentManagement({ csrf, onSessionExpired }) {
         rowKey="id"
         columns={columns}
         dataSource={visibleStudents}
-        pagination={false}
+        scroll={{ y: "min(26rem, 60vh)" }}
+        pagination={{
+          current,
+          pageSize,
+          hideOnSinglePage: true,
+          showSizeChanger: true,
+          pageSizeOptions: [10, 20, 50, 100],
+          showTotal: (total, range) =>
+            `第 ${range[0]}-${range[1]} 名 · 共 ${total} 名`,
+          onChange: (next, size) => {
+            setPageSize(size);
+            setPage(size === pageSize ? next : 1);
+          },
+        }}
         locale={{
           emptyText: (
             <Empty
@@ -344,7 +366,14 @@ export default function StudentManagement({ csrf, onSessionExpired }) {
               }
             >
               {keyword && (
-                <Button onClick={() => setSearch("")}>清空搜索</Button>
+                <Button
+                  onClick={() => {
+                    setSearch("");
+                    setPage(1);
+                  }}
+                >
+                  清空搜索
+                </Button>
               )}
             </Empty>
           ),
@@ -398,6 +427,7 @@ export default function StudentManagement({ csrf, onSessionExpired }) {
             onChange={(key) => {
               setSelected(tabs.find((name) => tabKey(name) === key));
               setSearch("");
+              setPage(1);
             }}
             renderTabBar={
               hasClasses

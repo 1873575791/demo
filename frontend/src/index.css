@@ -368,7 +368,10 @@ button.ant-btn.ant-btn-color-primary.ant-btn-variant-solid:not(:disabled) {
   color: #fff;
 }
 
-button.ant-btn.ant-btn-color-primary.ant-btn-variant-solid:not(:disabled):is(:hover, :active) {
+button.ant-btn.ant-btn-color-primary.ant-btn-variant-solid:not(:disabled):is(
+    :hover,
+    :active
+  ) {
   background-color: var(--ui-accent-hover);
 }
 
@@ -377,7 +380,10 @@ button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled) {
   color: #fff;
 }
 
-button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):is(:hover, :active) {
+button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):is(
+    :hover,
+    :active
+  ) {
   background-color: #942034;
 }
 
@@ -590,6 +596,36 @@ button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):is(:
 .roster-table tbody th {
   font-weight: 650;
   overflow-wrap: anywhere;
+}
+
+.roster-table .ant-table-thead th {
+  background: #f8faff;
+}
+
+.roster-table .ant-table-body {
+  scrollbar-width: thin;
+  scrollbar-color: #c7d3f2 transparent;
+}
+
+.roster-table .ant-table-body::-webkit-scrollbar {
+  width: 8px;
+}
+
+.roster-table .ant-table-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.roster-table .ant-table-body::-webkit-scrollbar-thumb {
+  border-radius: 4px;
+  background: #c7d3f2;
+}
+
+.roster-table .ant-table-body::-webkit-scrollbar-thumb:hover {
+  background: #a9bce8;
+}
+
+.roster-table .ant-table-pagination.ant-pagination {
+  margin: 0.85rem var(--roster-inset);
 }
 
 .roster-count {
