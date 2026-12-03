@@ -2085,7 +2085,7 @@ button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):is(
 .admin-chat-own-message .admin-chat-message-meta {
   justify-content: flex-end;
 }
-.admin-chat-message > p {
+.admin-chat-message-body {
   padding: 0.6rem 0.8rem;
   border: 1px solid var(--ui-line);
   border-radius: 3px 12px 12px;
@@ -2094,7 +2094,7 @@ button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):is(
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
-.admin-chat-own-message > p {
+.admin-chat-own-message .admin-chat-message-body {
   border-color: #d9e4ff;
   border-radius: 12px 3px 12px 12px;
   background: var(--ui-tint);
@@ -2114,6 +2114,9 @@ button.ant-btn.ant-btn-color-dangerous.ant-btn-variant-solid:not(:disabled):is(
 }
 .admin-chat-image + .admin-chat-image {
   margin-inline-start: 0.25rem;
+}
+body:has(.admin-chat-image-preview) {
+  overflow: hidden;
 }
 .admin-chat-empty {
   display: grid;

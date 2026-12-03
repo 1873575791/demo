@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Image } from "antd";
 import { request } from "./api";
 import { useAppMessage } from "./MessageProvider";
 
@@ -71,15 +72,16 @@ async function uploadImage(file, options, onProgress) {
 function ChatImage({ image }) {
   const scale = Math.min(1, 320 / image.width, 224 / image.height);
   return (
-    <a className="admin-chat-image" href={image.url} target="_blank" rel="noopener noreferrer" aria-label="查看原图">
-      <img
-        src={image.url}
-        alt="聊天图片"
-        width={Math.max(1, Math.round(image.width * scale))}
-        height={Math.max(1, Math.round(image.height * scale))}
-        loading="lazy"
-      />
-    </a>
+    <Image
+      src={image.url}
+      alt="聊天图片"
+      aria-label="预览图片"
+      width={Math.max(1, Math.round(image.width * scale))}
+      height={Math.max(1, Math.round(image.height * scale))}
+      loading="lazy"
+      classNames={{ root: "admin-chat-image" }}
+      styles={{ root: { height: "auto" }, image: { height: "auto" } }}
+    />
   );
 }
 
@@ -88,7 +90,11 @@ function messageContent(text, images) {
   const characters = Array.from(text);
   let previous = 0;
   return (
-    <>
+    <Image.PreviewGroup
+      items={images.map(({ url }) => url)}
+      preview={{ getContainer: "#root", alt: "聊天图片大图" }}
+      classNames={{ popup: { root: "admin-chat-image-preview" } }}
+    >
       {images.map((image) => {
         const position = image.position ?? 0;
         const before = characters.slice(previous, position).join("");
@@ -102,7 +108,7 @@ function messageContent(text, images) {
         );
       })}
       {characters.slice(previous).join("")}
-    </>
+    </Image.PreviewGroup>
   );
 }
 
@@ -500,7 +506,9 @@ export default function AdminChat({ csrf, onSessionExpired }) {
                       {timestamp.format(sent)}
                     </time>
                   </div>
-                  <p>{messageContent(text, images ?? (image ? [image] : []))}</p>
+                  <div className="admin-chat-message-body">
+                    {messageContent(text, images ?? (image ? [image] : []))}
+                  </div>
                 </li>
               );
             })}

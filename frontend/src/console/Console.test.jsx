@@ -525,10 +525,11 @@ test("keeps multiple draft images and sends them in order with the text", async 
   fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
   const log = screen.getByRole("log", { name: "聊天消息" });
-  const links = await within(log).findAllByRole("link", { name: "查看原图" });
-  expect(links.map((link) => link.getAttribute("href"))).toEqual(images.map((image) => image.url));
-  expect(links[1].previousSibling.textContent).toBe("截图📌");
-  expect(links[1].nextSibling.textContent).toBe("补充说明");
+  const previews = await within(log).findAllByRole("button", { name: "预览图片" });
+  expect(previews.map((preview) => within(preview).getByAltText("聊天图片").getAttribute("src")))
+    .toEqual(images.map((image) => image.url));
+  expect(previews[1].previousSibling.textContent).toBe("截图📌");
+  expect(previews[1].nextSibling.textContent).toBe("补充说明");
   expect(composer).toBeEmptyDOMElement();
   expect(uploads).toEqual([
     { size: 4, contentType: "image/jpeg" },
@@ -547,6 +548,34 @@ test("keeps multiple draft images and sends them in order with the text", async 
     posts[0],
   ]);
   openPicker.mockRestore();
+
+  fireEvent.click(previews[1]);
+  const lightbox = within(await screen.findByRole("dialog", { name: "聊天图片大图" }));
+  expect(lightbox.getByAltText("聊天图片大图")).toHaveAttribute("src", images[1].url);
+  fireEvent.keyDown(window, { key: "ArrowLeft", keyCode: 37 });
+  expect(lightbox.getByAltText("聊天图片大图")).toHaveAttribute("src", images[0].url);
+  fireEvent.click(lightbox.getByRole("button", { name: "close" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "聊天图片大图" })).not.toBeInTheDocument());
+});
+
+test("opens an existing single-image message in the preview from the keyboard", async () => {
+  const image = { url: "/api/chat/images/12", width: 800, height: 600 };
+  const history = {
+    messages: [{ id: 12, sender: "180****0001", own: false, text: "", sentAt: 1700000000, image }],
+    hasMore: false,
+  };
+  global.fetch = jest.fn(async (url) => ({
+    ok: true,
+    json: async () => url === "/api/user" ? profile : history,
+  }));
+  open("/chat");
+  const thumbnail = await screen.findByRole("button", { name: "预览图片" });
+  thumbnail.focus();
+  fireEvent.keyDown(thumbnail, { key: "Enter" });
+
+  const lightbox = within(await screen.findByRole("dialog", { name: "聊天图片大图" }));
+  expect(lightbox.getByAltText("聊天图片大图")).toHaveAttribute("src", image.url);
+  expect(lightbox.getByRole("button", { name: "zoomIn" })).toBeEnabled();
 });
 
 test("dismisses the account menu with Escape or a click outside", async () => {
