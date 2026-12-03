@@ -458,7 +458,8 @@ export default function SubscriptionUsage() {
         upload:
           recent.reduce((sum, point) => sum + point.upload, 0) / recent.length,
         download:
-          recent.reduce((sum, point) => sum + point.download, 0) / recent.length,
+          recent.reduce((sum, point) => sum + point.download, 0) /
+          recent.length,
       }
     : null;
 

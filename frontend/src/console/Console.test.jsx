@@ -24,11 +24,17 @@ jest.mock("./MarkdownViewer", () => ({
 
 function open(path) {
   function TestRoutes() {
-    return useRoutes([{ path: "/", element: <Console />, children: [
-      ...consolePageRoutes,
-      { path: "login", element: <></> },
-      { path: "examples/regular", element: <h1>文本效果示例</h1> },
-    ] }]);
+    return useRoutes([
+      {
+        path: "/",
+        element: <Console />,
+        children: [
+          ...consolePageRoutes,
+          { path: "login", element: <></> },
+          { path: "examples/regular", element: <h1>文本效果示例</h1> },
+        ],
+      },
+    ]);
   }
   render(
     <ConfigProvider theme={{ zeroRuntime: true, token: { motion: false } }}>
@@ -90,65 +96,115 @@ async function socketAt(index) {
   return sockets[index];
 }
 
-test.each(["/users", "/subscription", "/markdown", "/chat", "/examples/regular"])(
+test.each([
+  "/users",
+  "/subscription",
+  "/markdown",
+  "/chat",
+  "/examples/regular",
+])(
   "redirects a teacher from %s and exposes only the teaching pages",
   async (path) => {
     global.fetch = jest.fn(async (url) => ({
       ok: true,
-      json: async () => url === "/api/user" ? { ...profile, role: "teacher" } : { students: [] },
+      json: async () =>
+        url === "/api/user"
+          ? { ...profile, role: "teacher" }
+          : { students: [] },
     }));
     open(path);
     await screen.findByText("暂无学生。");
-    const navigation = within(screen.getByRole("navigation", { name: "平台导航" }));
-    expect(navigation.getAllByRole("link").map((link) => link.textContent)).toEqual(["点名", "学生管理"]);
-    expect(navigation.getByRole("button", { name: "教师账号菜单" })).toBeInTheDocument();
-    expect(global.fetch.mock.calls.map(([url]) => url).every((url) => url === "/api/user" || url.startsWith("/api/attendance?"))).toBe(true);
+    const navigation = within(
+      screen.getByRole("navigation", { name: "平台导航" }),
+    );
+    expect(
+      navigation.getAllByRole("link").map((link) => link.textContent),
+    ).toEqual(["点名", "学生管理"]);
+    expect(
+      navigation.getByRole("button", { name: "教师账号菜单" }),
+    ).toBeInTheDocument();
+    expect(
+      global.fetch.mock.calls
+        .map(([url]) => url)
+        .every(
+          (url) => url === "/api/user" || url.startsWith("/api/attendance?"),
+        ),
+    ).toBe(true);
   },
 );
 
-test.each(["teacher", "admin"])("opens the same student management actions for %s", async (role) => {
-  global.fetch = jest.fn(async (url) => ({
-    ok: true,
-    json: async () => url === "/api/user" ? { ...profile, role } : {
-      classes: ["一班"], students: [{ id: 1, name: "张三", className: "一班" }],
-    },
-  }));
-  open("/students");
-  await screen.findByRole("rowheader", { name: "张三" });
-  for (const name of ["新建班级", "删除班级", "添加学生", "导入学生", "编辑 张三", "删除 张三"]) {
-    expect(screen.getByRole("button", { name })).toBeEnabled();
-  }
-});
+test.each(["teacher", "admin"])(
+  "opens the same student management actions for %s",
+  async (role) => {
+    global.fetch = jest.fn(async (url) => ({
+      ok: true,
+      json: async () =>
+        url === "/api/user"
+          ? { ...profile, role }
+          : {
+              classes: ["一班"],
+              students: [{ id: 1, name: "张三", className: "一班" }],
+            },
+    }));
+    open("/students");
+    await screen.findByRole("rowheader", { name: "张三" });
+    for (const name of [
+      "新建班级",
+      "删除班级",
+      "添加学生",
+      "导入学生",
+      "编辑 张三",
+      "删除 张三",
+    ]) {
+      expect(screen.getByRole("button", { name })).toBeEnabled();
+    }
+  },
+);
 
 test("lets an administrator list accounts and save a role change", async () => {
   const teacher = { username: "18000000002", role: "admin" };
   global.fetch = jest.fn(async (url) => ({
     ok: true,
-    json: async () => ({
-      "/api/user": profile,
-      "/api/users": { users: [profile, teacher] },
-      "/api/users/role": { ...teacher, role: "teacher" },
-    })[url],
+    json: async () =>
+      ({
+        "/api/user": profile,
+        "/api/users": { users: [profile, teacher] },
+        "/api/users/role": { ...teacher, role: "teacher" },
+      })[url],
   }));
   open("/users");
   const row = within(await screen.findByRole("row", { name: /18000000002/ }));
   fireEvent.change(row.getByRole("combobox"), { target: { value: "teacher" } });
   fireEvent.click(row.getByRole("button", { name: "保存角色" }));
-  expect((await screen.findByText(/角色更新为教师/)).closest(".ant-message")).toBeInTheDocument();
-  expect(global.fetch).toHaveBeenCalledWith("/api/users/role", expect.objectContaining({
-    method: "POST",
-    body: JSON.stringify({ username: teacher.username, role: "teacher" }),
-    headers: expect.objectContaining({ "X-CSRF-Token": profile.csrf }),
-  }));
-  expect(within(screen.getByRole("row", { name: /18000000002/ })).getByRole("cell", { name: "教师" })).toBeInTheDocument();
-  expect(within(screen.getByRole("navigation", { name: "平台导航" })).getAllByRole("link")).toHaveLength(7);
+  expect(
+    (await screen.findByText(/角色更新为教师/)).closest(".ant-message"),
+  ).toBeInTheDocument();
+  expect(global.fetch).toHaveBeenCalledWith(
+    "/api/users/role",
+    expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({ username: teacher.username, role: "teacher" }),
+      headers: expect.objectContaining({ "X-CSRF-Token": profile.csrf }),
+    }),
+  );
+  expect(
+    within(screen.getByRole("row", { name: /18000000002/ })).getByRole("cell", {
+      name: "教师",
+    }),
+  ).toBeInTheDocument();
+  expect(
+    within(screen.getByRole("navigation", { name: "平台导航" })).getAllByRole(
+      "link",
+    ),
+  ).toHaveLength(7);
 });
 
 test("updates an open administration page when the account becomes a teacher", async () => {
   let role = "admin";
   global.fetch = jest.fn(async (url) => ({
     ok: true,
-    json: async () => url === "/api/user" ? { ...profile, role } : { students: [] },
+    json: async () =>
+      url === "/api/user" ? { ...profile, role } : { students: [] },
   }));
   open("/examples/regular");
   await screen.findByRole("heading", { name: "文本效果示例" });
@@ -156,25 +212,38 @@ test("updates an open administration page when the account becomes a teacher", a
   fireEvent.focus(window);
   await screen.findByText("暂无学生。");
   expect(screen.getByRole("heading", { name: "点名" })).toBeInTheDocument();
-  expect(screen.queryByRole("link", { name: "用户管理" })).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("link", { name: "用户管理" }),
+  ).not.toBeInTheDocument();
 });
 
 test("records attendance from the student roster", async () => {
   const student = { id: 1, name: "张三", className: "一班", status: null };
   global.fetch = jest.fn(async (url, { method }) => ({
     ok: true,
-    json: async () => url === "/api/user" ? { ...profile, role: "teacher" }
-      : method === "POST" ? { studentId: student.id, status: "present" } : { students: [student] },
+    json: async () =>
+      url === "/api/user"
+        ? { ...profile, role: "teacher" }
+        : method === "POST"
+          ? { studentId: student.id, status: "present" }
+          : { students: [student] },
   }));
   open("/attendance");
   const status = await screen.findByLabelText("张三 的出勤状态");
   const selectedDate = screen.getByLabelText("点名日期").value;
   fireEvent.change(status, { target: { value: "present" } });
   await waitFor(() => expect(status).toHaveValue("present"));
-  expect(global.fetch).toHaveBeenCalledWith("/api/attendance", expect.objectContaining({
-    method: "POST",
-    body: JSON.stringify({ date: selectedDate, studentId: student.id, status: "present" }),
-  }));
+  expect(global.fetch).toHaveBeenCalledWith(
+    "/api/attendance",
+    expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({
+        date: selectedDate,
+        studentId: student.id,
+        status: "present",
+      }),
+    }),
+  );
 });
 
 test("protects direct Markdown entry and returns there after login", async () => {
@@ -441,7 +510,9 @@ test("updates both account avatars through the authenticated profile endpoint", 
   fireEvent.change(within(navigation).getByLabelText("选择头像图片"), {
     target: { files: [file] },
   });
-  expect((await screen.findByText("头像已更新。")).closest(".ant-message")).toBeInTheDocument();
+  expect(
+    (await screen.findByText("头像已更新。")).closest(".ant-message"),
+  ).toBeInTheDocument();
   expect(prepareAvatar).toHaveBeenCalledWith(file);
   expect(global.fetch).toHaveBeenCalledWith(
     "/api/user/avatar",
