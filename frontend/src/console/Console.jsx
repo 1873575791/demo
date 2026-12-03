@@ -4,7 +4,8 @@ import Brand from "../Brand";
 import { request } from "./api";
 import { avatarTypes, prepareAvatar, uploadAvatarToOss } from "./avatar";
 import AdminChat from "./AdminChat";
-import { Attendance, StudentManagement, UserManagement } from "./Management";
+import { Attendance, UserManagement } from "./Management";
+import StudentManagement from "./StudentManagement";
 import SubscriptionUsage from "./SubscriptionUsage";
 
 const MarkdownViewer = lazy(() => import("./MarkdownViewer"));

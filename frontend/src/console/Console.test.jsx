@@ -100,6 +100,20 @@ test.each(["/users", "/subscription", "/markdown", "/chat", "/examples/regular"]
   },
 );
 
+test.each(["teacher", "admin"])("opens the same student management actions for %s", async (role) => {
+  global.fetch = jest.fn(async (url) => ({
+    ok: true,
+    json: async () => url === "/api/user" ? { ...profile, role } : {
+      classes: ["一班"], students: [{ id: 1, name: "张三", className: "一班" }],
+    },
+  }));
+  open("/students");
+  await screen.findByRole("rowheader", { name: "张三" });
+  for (const name of ["新建班级", "添加学生", "导入学生", "编辑 张三"]) {
+    expect(screen.getByRole("button", { name })).toBeEnabled();
+  }
+});
+
 test("lets an administrator list accounts and save a role change", async () => {
   const teacher = { username: "18000000002", role: "admin" };
   global.fetch = jest.fn(async (url) => ({

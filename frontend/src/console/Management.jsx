@@ -1,8 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { request } from "./api";
 
-const primary = "ui-button ui-button-primary";
 const secondary = "ui-button ui-button-secondary";
 const roles = { admin: "管理员", teacher: "教师" };
 const attendanceOptions = [
@@ -12,7 +11,7 @@ const attendanceOptions = [
   { value: null, label: "未点名" },
 ];
 
-function useCollection(path, key, onSessionExpired) {
+export function useCollection(path, key, onSessionExpired) {
   const [result, setResult] = useState(null);
   const [attempt, setAttempt] = useState(0);
 
@@ -21,7 +20,7 @@ function useCollection(path, key, onSessionExpired) {
     const controller = new AbortController();
     request(path, { signal: controller.signal })
       .then((data) => {
-        if (!controller.signal.aborted) setResult({ path, attempt, items: data[key] });
+        if (!controller.signal.aborted) setResult({ path, attempt, items: key ? data[key] : data });
       })
       .catch((error) => {
         if (controller.signal.aborted) return;
@@ -43,7 +42,7 @@ function useCollection(path, key, onSessionExpired) {
   };
 }
 
-function Notice({ notice }) {
+export function Notice({ notice }) {
   return notice && (
     <p className={`ui-notice${notice.error ? " ui-notice-error" : ""}`} role={notice.error ? "alert" : "status"}>
       {notice.text}
@@ -51,7 +50,7 @@ function Notice({ notice }) {
   );
 }
 
-function CollectionState({ collection, empty, children }) {
+export function CollectionState({ collection, empty, children }) {
   if (collection.error) {
     return (
       <div className="ui-state">
@@ -133,95 +132,6 @@ export function UserManagement({ profile, onRoleChange, onSessionExpired }) {
                   pending={pending}
                   onSave={saveRole}
                 />
-              ))}
-            </tbody>
-          </table>
-        </CollectionState>
-      </div>
-    </section>
-  );
-}
-
-const blankStudent = { name: "", className: "" };
-
-export function StudentManagement({ csrf, onSessionExpired }) {
-  const students = useCollection("/api/students", "students", onSessionExpired);
-  const [draft, setDraft] = useState(blankStudent);
-  const [pending, setPending] = useState(false);
-  const [notice, setNotice] = useState(null);
-  const nameInput = useRef(null);
-
-  async function saveStudent(event) {
-    event.preventDefault();
-    if (pending || !students.items) return;
-    setPending(true);
-    setNotice(null);
-    try {
-      const saved = await request("/api/students", { data: draft, csrf });
-      students.updateItems((items) => draft.id
-        ? items.map((item) => item.id === saved.id ? saved : item)
-        : [...items, saved]);
-      setNotice({ text: draft.id ? "学生信息已更新。" : "学生已添加。" });
-      setDraft(blankStudent);
-    } catch (error) {
-      if (error.status === 401) onSessionExpired();
-      else setNotice({ text: error.message, error: true });
-    } finally {
-      setPending(false);
-    }
-  }
-
-  return (
-    <section aria-labelledby="students-heading">
-      <h1 className="ui-title ui-page-heading" id="students-heading">学生管理</h1>
-      <Notice notice={notice} />
-      <form className="ui-panel management-editor" onSubmit={saveStudent}>
-        <h2 className="ui-section-title">{draft.id ? "编辑学生" : "添加学生"}</h2>
-        <div className="management-editor-fields">
-          <label>
-            <span className="ui-label">姓名</span>
-            <input
-              className="ui-input"
-              ref={nameInput}
-              required
-              maxLength={60}
-              disabled={pending}
-              value={draft.name}
-              onChange={(event) => setDraft({ ...draft, name: event.target.value })}
-            />
-          </label>
-          <label>
-            <span className="ui-label">班级</span>
-            <input
-              className="ui-input"
-              maxLength={60}
-              disabled={pending}
-              value={draft.className}
-              onChange={(event) => setDraft({ ...draft, className: event.target.value })}
-            />
-          </label>
-          <button className={primary} type="submit" disabled={pending || !students.items || !draft.name.trim()}>
-            {pending ? "保存中…" : draft.id ? "保存学生" : "添加学生"}
-          </button>
-          {draft.id && <button className={secondary} type="button" disabled={pending} onClick={() => setDraft(blankStudent)}>取消</button>}
-        </div>
-      </form>
-      <div className="ui-panel management-table-wrap">
-        <CollectionState collection={students} empty="暂无学生。">
-          <table className="management-table" aria-label="学生名册">
-            <thead><tr><th scope="col">姓名</th><th scope="col">班级</th><th scope="col">操作</th></tr></thead>
-            <tbody>
-              {students.items?.map(({ id, name, className }) => (
-                <tr key={id}>
-                  <th scope="row">{name}</th><td>{className || "—"}</td>
-                  <td>
-                    <button className={secondary} type="button" disabled={pending} aria-label={`编辑 ${name}`} onClick={() => {
-                      setDraft({ id, name, className });
-                      setNotice(null);
-                      nameInput.current?.focus();
-                    }}>编辑</button>
-                  </td>
-                </tr>
               ))}
             </tbody>
           </table>

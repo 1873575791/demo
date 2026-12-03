@@ -9,10 +9,12 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import zipfile
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from urllib.parse import urlencode
 
 spec = importlib.util.spec_from_file_location("console_server", Path(__file__).parents[1] / "server.py")
 server = importlib.util.module_from_spec(spec)
@@ -122,17 +124,24 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call(path, "POST", {**demote, "role": "admin"}, csrf=admin["csrf"])["status"], 200)
         self.assertEqual(self.call("/api/users", cookie=cookie)["status"], 200)
 
-    def test_teacher_can_edit_roster_and_record_attendance_by_date(self):
+    def test_teacher_and_admin_share_roster_and_attendance_permissions(self):
         username = "18000000001"
         (self.root / "runtime" / "admin-accounts.json").write_text(json.dumps({username: self.encoded}))
         admin = self.login()
-        self.call("/api/users/role", "POST", {"username": username, "role": "teacher"}, csrf=admin["csrf"])
+        self.assertEqual(self.call("/api/users/role", "POST", {"username": username, "role": "teacher"},
+                                   csrf=admin["csrf"])["status"], 200)
         signed_in = self.call("/api/session", "POST", {"username": username, "password": self.password})
-        teacher = {"cookie": signed_in["headers"]["Set-Cookie"].split(";")[0], "csrf": json.loads(signed_in["body"])["csrf"]}
+        profile = json.loads(signed_in["body"])
+        self.assertEqual(profile["role"], "teacher")
+        teacher = {"cookie": signed_in["headers"]["Set-Cookie"].split(";")[0], "csrf": profile["csrf"]}
         roster, attendance = "/api/students", "/api/attendance"
         info = {"name": "张三", "className": "一班"}
         self.assertEqual(self.call(roster, cookie="")["status"], 401)
         self.assertEqual(self.call(roster, "POST", info, cookie=teacher["cookie"])["status"], 403)
+        self.assertEqual(self.call(roster, "POST", info, **teacher)["status"], 400)
+        for name in ("一班", "二班"):
+            self.assertEqual(self.call("/api/students/classes", "POST", {"name": name}, **teacher)["status"], 200)
+        self.assertEqual(self.call(roster, "POST", {**info, "className": ""}, **teacher)["status"], 400)
         saved = self.call(roster, "POST", info, **teacher)
         self.assertEqual(saved["status"], 200)
         student = json.loads(saved["body"])
@@ -141,11 +150,81 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call(attendance, "POST", entry, **teacher)["status"], 200)
         self.assertEqual(self.call(roster, "POST", {**student, "className": "二班"}, **teacher)["status"], 200)
         for day, status in (("2026-12-03", "present"), ("2026-12-04", None)):
-            result = self.call(attendance, query=f"date={day}")
+            result = self.call(attendance, query=f"date={day}", **teacher)
             self.assertEqual(json.loads(result["body"]), {"students": [{**student, "className": "二班", "status": status}]})
         self.assertEqual(self.call(attendance, "POST", {**entry, "status": None}, **teacher)["status"], 200)
         result = self.call(attendance, query="date=2026-12-03")
         self.assertIsNone(json.loads(result["body"])["students"][0]["status"])
+        self.assertEqual(self.call(attendance, "POST", {**entry, "status": "leave"}, csrf=admin["csrf"])["status"], 200)
+
+        imported = self.call("/api/students/import", "POST", raw="姓名\n李四\n".encode(), content_type="text/csv",
+                             query=urlencode({"className": "一班"}), **teacher)
+        self.assertEqual(json.loads(imported["body"]), {"count": 1, "alreadyImported": False})
+        roster_as_teacher = self.call(roster, **teacher)
+        self.assertEqual(roster_as_teacher["status"], 200)
+        self.assertEqual(roster_as_teacher["body"], self.call(roster)["body"])
+        teacher_attendance = json.loads(self.call(attendance, query="date=2026-12-03", **teacher)["body"])
+        self.assertEqual([(row["name"], row["status"]) for row in teacher_attendance["students"]],
+                         [("张三", "leave"), ("李四", None)])
+
+    def test_student_class_migration_preserves_assigned_and_unassigned_students(self):
+        with server.connect() as db:
+            db.executemany("INSERT INTO students(name,class_name) VALUES(?,?)", [("王五", "三班"), ("李四", ""), ("赵六", "三班")])
+        server.initialize()
+        self.login()
+        roster = json.loads(self.call("/api/students")["body"])
+        self.assertEqual(roster["classes"], ["三班"])
+        self.assertEqual([(student["name"], student["className"]) for student in roster["students"]],
+                         [("王五", "三班"), ("李四", ""), ("赵六", "三班")])
+
+    def test_student_csv_import_is_atomic_and_safe_to_retry(self):
+        admin = self.login()
+        csrf = admin["csrf"]
+        path = "/api/students/import"
+        query = urlencode({"className": "一班"})
+        payload = "姓名,备注\r\n张三,\"有,逗号\"\r\n李四,\r\n".encode("utf-8-sig")
+        options = {"content_type": "text/csv", "query": query}
+        self.assertEqual(self.call(path, "POST", raw=payload, csrf=csrf, **options)["status"], 400)
+        self.assertEqual(self.call("/api/students/classes", "POST", {"name": "一班"}, csrf=csrf)["status"], 200)
+        self.assertEqual(self.call("/api/students/classes", "POST", {"name": " 一班 "}, csrf=csrf)["status"], 409)
+        self.assertEqual(self.call(path, "POST", raw=payload, **options)["status"], 403)
+
+        invalid = "姓名,备注\n王五,\n,缺少姓名\n".encode()
+        result = self.call(path, "POST", raw=invalid, csrf=csrf, **options)
+        self.assertEqual(result["status"], 400)
+        self.assertIn("第 3 行", json.loads(result["body"])["error"])
+        self.assertEqual(json.loads(self.call("/api/students")["body"])["students"], [])
+
+        for is_retry in (False, True):
+            result = self.call(path, "POST", raw=payload, csrf=csrf, **options)
+            self.assertEqual(result["status"], 200)
+            self.assertEqual(json.loads(result["body"]), {"count": 2, "alreadyImported": is_retry})
+        students = json.loads(self.call("/api/students")["body"])["students"]
+        self.assertEqual([(row["name"], row["className"]) for row in students], [("张三", "一班"), ("李四", "一班")])
+
+    def test_student_excel_import_reads_first_worksheet_and_name_column(self):
+        csrf = self.login()["csrf"]
+        self.call("/api/students/classes", "POST", {"name": "二班"}, csrf=csrf)
+        workbook = io.BytesIO()
+        with zipfile.ZipFile(workbook, "w") as archive:
+            archive.writestr("xl/workbook.xml", '<workbook xmlns:r="rel"><sheets><sheet r:id="r7"/><sheet r:id="r1"/></sheets></workbook>')
+            archive.writestr("xl/_rels/workbook.xml.rels", '<Relationships>'
+                             '<Relationship Id="r7" Target="/xl/worksheets/sheet7.xml"/>'
+                             '<Relationship Id="r1" Target="worksheets/sheet1.xml"/>'
+                             '<Relationship Id="r2" Type="test/sharedStrings" Target="sharedStrings.xml"/></Relationships>')
+            archive.writestr("xl/sharedStrings.xml", '<sst><si><t>姓名</t></si><si><r><t>张</t></r><r><t>三</t></r></si></sst>')
+            archive.writestr("xl/worksheets/sheet7.xml", '<worksheet><sheetData>'
+                             '<row r="1"><c r="B1" t="s"><v>0</v></c></row>'
+                             '<row r="2"><c r="B2" t="s"><v>1</v></c></row>'
+                             '<row r="3"><c r="B3" t="inlineStr"><is><t>李四</t></is></c></row>'
+                             '</sheetData></worksheet>')
+        path, query = "/api/students/import", urlencode({"className": "二班"})
+        result = self.call(path, "POST", raw=workbook.getvalue(), content_type=server.XLSX_CONTENT_TYPE, query=query, csrf=csrf)
+        self.assertEqual(result["status"], 200)
+        self.assertEqual(json.loads(result["body"])["count"], 2)
+        self.assertEqual([row["name"] for row in json.loads(self.call("/api/students")["body"])["students"]], ["张三", "李四"])
+        result = self.call(path, "POST", raw=b"not a spreadsheet", content_type=server.XLSX_CONTENT_TYPE, query=query, csrf=csrf)
+        self.assertEqual(result["status"], 400)
 
     def test_cookie_security_flags(self):
         r = self.call("/api/session", "POST", {"username": server.ADMIN_USERNAME, "password": self.password})
