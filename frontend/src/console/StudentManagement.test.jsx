@@ -96,11 +96,41 @@ test("switches class rosters and assigns an imported file to the selected class"
       { id: 3, name: "王五", className: "一班" },
     ],
   };
-  global.fetch = jest.fn(async (path) => ({
-    ok: true,
-    json: async () =>
-      path === "/api/students" ? roster : { count: 1, alreadyImported: false },
-  }));
+  const uploads = new Map();
+  global.fetch = jest.fn(async (path, options) => {
+    if (path === "/api/students") return { ok: true, json: async () => roster };
+    const payload = JSON.parse(options.body);
+    if (path === "/api/students/import/start") {
+      const chunks = Math.ceil(payload.size / 2880);
+      uploads.set("upload-1", { chunks, parts: new Set() });
+      return {
+        ok: true,
+        json: async () => ({ uploadId: "upload-1", chunks, chunkBytes: 2880 }),
+      };
+    }
+    if (path === "/api/students/import/chunk") {
+      const upload = uploads.get(payload.uploadId);
+      upload.parts.add(payload.index);
+      return {
+        ok: true,
+        json: async () => ({
+          received: upload.parts.size,
+          total: upload.chunks,
+        }),
+      };
+    }
+    if (path === "/api/students/import/finish") {
+      const upload = uploads.get(payload.uploadId);
+      return upload.parts.size === upload.chunks
+        ? { ok: true, json: async () => ({ count: 1, alreadyImported: false }) }
+        : {
+            ok: false,
+            status: 400,
+            json: async () => ({ error: "表格分片不完整，请重新导入" }),
+          };
+    }
+    return { ok: true, json: async () => ({}) };
+  });
   open();
   expect(
     await screen.findByRole("rowheader", { name: "张三" }),
@@ -142,15 +172,64 @@ test("switches class rosters and assigns an imported file to the selected class"
     ),
   );
   expect(global.fetch).toHaveBeenCalledWith(
-    `/api/students/import?className=${encodeURIComponent("二班")}`,
+    "/api/students/import/finish",
     expect.objectContaining({
       method: "POST",
-      headers: expect.objectContaining({
-        "Content-Type": "text/csv",
-        "X-CSRF-Token": "test-csrf",
-      }),
+      body: JSON.stringify({ uploadId: "upload-1" }),
+      headers: expect.objectContaining({ "X-CSRF-Token": "test-csrf" }),
     }),
   );
+  // Every write must stay under the production gateway's 4 KB body cap.
+  for (const [, options] of global.fetch.mock.calls) {
+    if (options?.method === "POST") {
+      expect(options.body.length).toBeLessThanOrEqual(4096);
+    }
+  }
+});
+
+test("splits large rosters into gateway-safe chunks and completes the import", async () => {
+  const roster = { classes: ["一班"], students: [] };
+  const lines = ["姓名"];
+  for (let i = 0; i < 1200; i += 1)
+    lines.push(`学生${String(i).padStart(4, "0")}`);
+  const received = new Set();
+  let chunks = 0;
+  global.fetch = jest.fn(async (path, options) => {
+    if (path === "/api/students") return { ok: true, json: async () => roster };
+    const payload = JSON.parse(options.body);
+    if (path === "/api/students/import/start") {
+      chunks = Math.ceil(payload.size / 2880);
+      return {
+        ok: true,
+        json: async () => ({ uploadId: "big", chunks, chunkBytes: 2880 }),
+      };
+    }
+    if (path === "/api/students/import/chunk") {
+      expect(options.body.length).toBeLessThanOrEqual(4096);
+      received.add(payload.index);
+      return {
+        ok: true,
+        json: async () => ({ received: received.size, total: chunks }),
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({ count: 1200, alreadyImported: false }),
+    };
+  });
+  open();
+  fireEvent.click(await screen.findByRole("button", { name: "导入学生" }));
+  const modal = screen.getByRole("dialog", { name: "导入学生" });
+  const file = new File([lines.join("\n")], "big.csv", { type: "text/csv" });
+  await act(async () =>
+    userEvent.upload(modal.querySelector('input[type="file"]'), file),
+  );
+  fireEvent.click(within(modal).getByRole("button", { name: "确认导入" }));
+  expect(
+    await screen.findByText("已导入 1200 名学生到「一班」。"),
+  ).toBeInTheDocument();
+  expect(chunks).toBeGreaterThan(1);
+  expect(received.size).toBe(chunks);
 });
 
 test("uses a message for the server error and keeps the form open", async () => {

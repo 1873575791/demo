@@ -161,3 +161,7 @@ curl -fsS https://zmlproxy.icu/healthz
 ## Roll back application code
 
 Stop `vpn-demo-deploy.timer`, restore the previous `current` symlink recorded in `/var/lib/vpn-demo-deploy/installed.json` and the matching revision environment file, then restart `vpn-console`. To resume automatic deployment, revert/fix the source on `main`, wait for the tested release to publish, and start the timer again. Application rollbacks do not replace the live subscription database.
+
+## Gateway request body cap
+
+The domain's nginx rejects request bodies larger than 4 KB with `413`, and the deployment timer never edits nginx. Roster imports therefore never send the file as one body: the console splits it into base64 chunks (`POST /api/students/import/start`, `/chunk`, `/finish`) whose whole JSON envelope stays under 4096 bytes, and the backend reassembles, checksums and stores the file server-side. Any future endpoint that accepts uploads must follow the same pattern or the gateway limit must be raised manually in the 443 server block (`client_max_body_size 2m;` followed by `nginx -t` and a reload).

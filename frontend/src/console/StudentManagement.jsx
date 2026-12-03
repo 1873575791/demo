@@ -5,6 +5,7 @@ import {
   Form,
   Input,
   Modal,
+  Progress,
   Select,
   Spin,
   Table,
@@ -18,12 +19,82 @@ import { useAppMessage } from "./MessageProvider";
 const XLSX_TYPE =
   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const MAX_FILE_SIZE = 1024 * 1024;
+// The production gateway rejects request bodies over 4 KB, so files upload as
+// base64 chunks whose JSON envelope stays below that cap.
+const CHUNK_BYTES = 2880;
+const UPLOAD_CONCURRENCY = 6;
 const tabKey = (name) => `class:${name}`;
 
 function spreadsheetType(name) {
   if (/\.xlsx$/i.test(name)) return XLSX_TYPE;
   if (/\.csv$/i.test(name)) return "text/csv";
   return null;
+}
+
+async function sendChunk(payload, csrf) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await request("/api/students/import/chunk", {
+        data: payload,
+        csrf,
+      });
+    } catch (error) {
+      if (attempt >= 2 || (error.status && error.status < 500)) throw error;
+    }
+  }
+}
+
+async function readBytes(file) {
+  if (typeof file.arrayBuffer === "function") {
+    return new Uint8Array(await file.arrayBuffer());
+  }
+  // Older engines (and jsdom) lack Blob.arrayBuffer; FileReader covers them.
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+async function uploadRoster(file, className, csrf, onProgress) {
+  const bytes = await readBytes(file);
+  const kind = spreadsheetType(file.name) === XLSX_TYPE ? "xlsx" : "csv";
+  const session = await request("/api/students/import/start", {
+    data: { className, size: bytes.length, kind },
+    csrf,
+  });
+  const chunkBytes = session.chunkBytes || CHUNK_BYTES;
+  const queue = Array.from({ length: session.chunks }, (_, index) => index);
+  let received = 0;
+  async function worker() {
+    while (queue.length) {
+      const index = queue.shift();
+      const slice = bytes.subarray(
+        index * chunkBytes,
+        (index + 1) * chunkBytes,
+      );
+      let binary = "";
+      for (let i = 0; i < slice.length; i += 1)
+        binary += String.fromCharCode(slice[i]);
+      await sendChunk(
+        { uploadId: session.uploadId, index, data: btoa(binary) },
+        csrf,
+      );
+      received += 1;
+      onProgress(Math.round((received / session.chunks) * 100));
+    }
+  }
+  await Promise.all(
+    Array.from(
+      { length: Math.min(UPLOAD_CONCURRENCY, session.chunks) },
+      worker,
+    ),
+  );
+  return request("/api/students/import/finish", {
+    data: { uploadId: session.uploadId },
+    csrf,
+  });
 }
 
 function RosterDialog({
@@ -38,6 +109,7 @@ function RosterDialog({
   const { mode, student, className: deletedClass } = editor;
   const message = useAppMessage();
   const [pending, setPending] = useState(false);
+  const [progress, setProgress] = useState(null);
   const isClass = mode === "class";
   const isImport = mode === "import";
   const isClassDeletion = mode === "delete-class";
@@ -81,11 +153,8 @@ function RosterDialog({
         onSaved(created.name, `已创建班级「${created.name}」。`);
       } else if (isImport) {
         const file = files[0].originFileObj ?? files[0];
-        const query = new URLSearchParams({ className });
-        const result = await request(`/api/students/import?${query}`, {
-          file: file.slice(0, file.size, spreadsheetType(file.name)),
-          csrf,
-        });
+        setProgress(0);
+        const result = await uploadRoster(file, className, csrf, setProgress);
         if (result.alreadyImported) {
           onSaved(
             className,
@@ -110,6 +179,7 @@ function RosterDialog({
       else message.error(error.message);
     } finally {
       setPending(false);
+      setProgress(null);
     }
   }
 
@@ -142,7 +212,15 @@ function RosterDialog({
           ? { danger: true }
           : { htmlType: "submit", form: "student-roster-form" }
       }
-      okText={isDelete ? "确认删除" : isImport ? "确认导入" : "保存"}
+      okText={
+        isDelete
+          ? "确认删除"
+          : isImport
+            ? progress === null
+              ? "确认导入"
+              : `上传中 ${progress}%`
+            : "保存"
+      }
       cancelText="取消"
       onOk={isDelete ? () => submit() : undefined}
       onCancel={() => {
@@ -232,6 +310,9 @@ function RosterDialog({
                 <Button>选择表格文件</Button>
               </Upload>
             </Form.Item>
+          )}
+          {isImport && progress !== null && (
+            <Progress percent={progress} size="small" status="active" />
           )}
         </Form>
       )}

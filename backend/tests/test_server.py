@@ -268,6 +268,67 @@ class ConsoleTests(unittest.TestCase):
         result = self.call(path, "POST", raw=b"not a spreadsheet", content_type=server.XLSX_CONTENT_TYPE, query=query, csrf=csrf)
         self.assertEqual(result["status"], 400)
 
+    def test_chunked_import_stays_under_gateway_body_cap_and_is_idempotent(self):
+        csrf = self.login()["csrf"]
+        self.assertEqual(self.call("/api/students/classes", "POST", {"name": "一班"}, csrf=csrf)["status"], 200)
+        payload = ("姓名\n" + "".join(f"学生{i:04d}\n" for i in range(400))).encode()
+        started = self.call("/api/students/import/start", "POST",
+                            {"className": "一班", "size": len(payload), "kind": "csv"}, csrf=csrf)
+        self.assertEqual(started["status"], 200)
+        session = json.loads(started["body"])
+        self.assertEqual(session["chunks"],
+                         (len(payload) + server.IMPORT_CHUNK_BYTES - 1) // server.IMPORT_CHUNK_BYTES)
+        self.assertGreater(session["chunks"], 1)
+
+        def upload(upload_id):
+            for index in range(session["chunks"]):
+                part = payload[index * server.IMPORT_CHUNK_BYTES:(index + 1) * server.IMPORT_CHUNK_BYTES]
+                request = {"uploadId": upload_id, "index": index, "data": base64.b64encode(part).decode()}
+                self.assertLessEqual(len(json.dumps(request).encode()), 4096)
+                self.assertEqual(self.call("/api/students/import/chunk", "POST", request, csrf=csrf)["status"], 200)
+            return self.call("/api/students/import/finish", "POST", {"uploadId": upload_id}, csrf=csrf)
+
+        finished = upload(session["uploadId"])
+        self.assertEqual(json.loads(finished["body"]), {"count": 400, "alreadyImported": False})
+        retry = json.loads(self.call("/api/students/import/start", "POST",
+                                     {"className": "一班", "size": len(payload), "kind": "csv"}, csrf=csrf)["body"])
+        self.assertEqual(json.loads(upload(retry["uploadId"])["body"]), {"count": 400, "alreadyImported": True})
+        self.assertEqual(len(json.loads(self.call("/api/students")["body"])["students"]), 400)
+
+    def test_chunked_import_rejects_bad_sessions_and_allows_teachers(self):
+        csrf = self.login()["csrf"]
+        self.call("/api/students/classes", "POST", {"name": "一班"}, csrf=csrf)
+        payload = "姓名\n张三\n".encode()
+        started = json.loads(self.call("/api/students/import/start", "POST",
+                                       {"className": "一班", "size": len(payload), "kind": "csv"}, csrf=csrf)["body"])
+        upload_id = started["uploadId"]
+        self.assertEqual(self.call("/api/students/import/finish", "POST", {"uploadId": upload_id}, csrf=csrf)["status"], 400)
+        for bad in ({"uploadId": upload_id, "index": 9, "data": "AA=="},
+                    {"uploadId": upload_id, "index": 0, "data": "!!!"},
+                    {"uploadId": upload_id, "index": 0, "data": base64.b64encode(b"short").decode()},
+                    {"uploadId": "missing", "index": 0, "data": "AA=="}):
+            self.assertEqual(self.call("/api/students/import/chunk", "POST", bad, csrf=csrf)["status"], 400)
+        self.assertEqual(self.call("/api/students/import/start", "POST",
+                                   {"className": "一班", "size": server.STUDENT_IMPORT_BYTES + 1, "kind": "csv"},
+                                   csrf=csrf)["status"], 400)
+        username = "18000000002"
+        (self.root / "runtime" / "admin-accounts.json").write_text(json.dumps({username: self.encoded}))
+        signed_in = self.call("/api/session", "POST", {"username": username, "password": self.password})
+        teacher_cookie = signed_in["headers"]["Set-Cookie"].split(";")[0]
+        teacher_csrf = json.loads(signed_in["body"])["csrf"]
+        self.assertEqual(self.call("/api/users/role", "POST", {"username": username, "role": "teacher"}, csrf=csrf)["status"], 200)
+        teacher_start = self.call("/api/students/import/start", "POST",
+                                  {"className": "一班", "size": len(payload), "kind": "csv"},
+                                  csrf=teacher_csrf, cookie=teacher_cookie)
+        self.assertEqual(teacher_start["status"], 200)
+        teacher_id = json.loads(teacher_start["body"])["uploadId"]
+        self.assertEqual(self.call("/api/students/import/chunk", "POST",
+                                   {"uploadId": teacher_id, "index": 0, "data": base64.b64encode(payload).decode()},
+                                   csrf=teacher_csrf, cookie=teacher_cookie)["status"], 200)
+        self.assertEqual(json.loads(self.call("/api/students/import/finish", "POST", {"uploadId": teacher_id},
+                                              csrf=teacher_csrf, cookie=teacher_cookie)["body"]),
+                         {"count": 1, "alreadyImported": False})
+
     def test_cookie_security_flags(self):
         r = self.call("/api/session", "POST", {"username": server.ADMIN_USERNAME, "password": self.password})
         for flag in ["HttpOnly", "SameSite=Strict", "Secure", "Max-Age=14400"]:

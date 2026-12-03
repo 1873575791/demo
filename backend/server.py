@@ -35,11 +35,16 @@ USER_ROLES = (ADMIN_ROLE, TEACHER_ROLE)
 ATTENDANCE_STATUSES = ("present", "absent", "leave")
 STUDENT_IMPORT_BYTES = 1024 * 1024
 STUDENT_IMPORT_ROWS = 1000
+# The production gateway caps request bodies at 4 KB, so roster files travel as
+# base64 chunks whose whole JSON envelope stays under that cap.
+IMPORT_CHUNK_BYTES = 2880
+IMPORT_UPLOAD_TTL = 600
 XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 SHARED_API_PATHS = frozenset({
     "/api/user", "/api/user/avatar", "/api/user/avatar/upload", "/api/user/avatar/complete",
     "/api/logout", "/api/students", "/api/students/delete", "/api/students/classes", "/api/students/classes/delete",
-    "/api/students/import", "/api/attendance",
+    "/api/students/import", "/api/students/import/start", "/api/students/import/chunk",
+    "/api/students/import/finish", "/api/attendance",
 })
 COOKIE = "vpn_session"
 ITERATIONS = 600_000
@@ -279,6 +284,12 @@ def initialize():
         db.execute("""CREATE TABLE IF NOT EXISTS student_imports (
             class_name TEXT NOT NULL, digest TEXT NOT NULL,
             PRIMARY KEY (class_name, digest))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS student_import_uploads (
+            upload_id TEXT PRIMARY KEY, class_name TEXT NOT NULL, size INTEGER NOT NULL,
+            chunks INTEGER NOT NULL, kind TEXT NOT NULL, created INTEGER NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS student_import_chunks (
+            upload_id TEXT NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL,
+            PRIMARY KEY (upload_id, idx))""")
         db.execute("""CREATE TABLE IF NOT EXISTS attendance (
             day TEXT NOT NULL, student_id INTEGER NOT NULL REFERENCES students(id),
             status TEXT NOT NULL CHECK(status IN ('present', 'absent', 'leave')),
@@ -539,6 +550,37 @@ def import_student_names(rows):
     return names
 
 
+def roster_names(contents, kind):
+    rows = xlsx_rows(contents) if kind == "xlsx" else csv_rows(contents)
+    return import_student_names(rows)
+
+
+def commit_roster(db, class_name, contents, names):
+    file_digest = hashlib.sha256(contents).hexdigest()
+    db.execute("BEGIN IMMEDIATE")
+    if not student_class_exists(db, class_name):
+        raise StudentImportError("班级已删除，请重新选择班级")
+    inserted = db.execute("""INSERT INTO student_imports(class_name,digest) VALUES(?,?)
+                          ON CONFLICT DO NOTHING""", (class_name, file_digest)).rowcount
+    if inserted:
+        db.executemany("INSERT INTO students(name,class_name) VALUES(?,?)", ((name, class_name) for name in names))
+    return {"count": len(names), "alreadyImported": not inserted}
+
+
+def store_roster(db, class_name, contents, kind):
+    try:
+        names = roster_names(contents, kind)
+    except StudentImportError as error:
+        return "400 Bad Request", {"error": str(error)}
+    except (csv.Error, ElementTree.ParseError, zipfile.BadZipFile, zlib.error,
+            IndexError, KeyError, RuntimeError, ValueError):
+        return "400 Bad Request", {"error": "无法读取表格，请检查文件格式"}
+    try:
+        return "200 OK", commit_roster(db, class_name, contents, names)
+    except StudentImportError as error:
+        return "400 Bad Request", {"error": str(error)}
+
+
 def import_students(environ, db, start):
     class_name = parse_qs(environ.get("QUERY_STRING", "")).get("className", [""])[0]
     if not student_class_exists(db, class_name):
@@ -550,23 +592,76 @@ def import_students(environ, db, start):
     if not 0 < length <= STUDENT_IMPORT_BYTES:
         return response(start, "400 Bad Request", {"error": "请选择非空且不超过 1 MB 的表格文件"})
     contents = environ["wsgi.input"].read(length)
-    rows = xlsx_rows(contents) if content_type == XLSX_CONTENT_TYPE else csv_rows(contents)
-    try:
-        names = import_student_names(rows)
-    except StudentImportError as error:
-        return response(start, "400 Bad Request", {"error": str(error)})
-    except (csv.Error, ElementTree.ParseError, zipfile.BadZipFile, zlib.error,
-            IndexError, KeyError, RuntimeError, ValueError):
-        return response(start, "400 Bad Request", {"error": "无法读取表格，请检查文件格式"})
-    file_digest = hashlib.sha256(contents).hexdigest()
+    kind = "xlsx" if content_type == XLSX_CONTENT_TYPE else "csv"
+    status, body = store_roster(db, class_name, contents, kind)
+    return response(start, status, body)
+
+
+def import_upload_row(db, upload_id):
+    if not isinstance(upload_id, str):
+        return None
+    row = db.execute("SELECT * FROM student_import_uploads WHERE upload_id=?", (upload_id,)).fetchone()
+    if row is None or row["created"] <= int(time.time()) - IMPORT_UPLOAD_TTL:
+        return None
+    return row
+
+
+def import_start(db, start, payload):
+    class_name, size, kind = payload.get("className"), payload.get("size"), payload.get("kind")
+    if not isinstance(class_name, str) or not student_class_exists(db, class_name):
+        return response(start, "400 Bad Request", {"error": "请先创建并选择班级"})
+    if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= STUDENT_IMPORT_BYTES:
+        return response(start, "400 Bad Request", {"error": "请选择非空且不超过 1 MB 的表格文件"})
+    if kind not in ("csv", "xlsx"):
+        return response(start, "400 Bad Request", {"error": "请选择 Excel（.xlsx）或 CSV 文件"})
+    now = int(time.time())
+    upload_id = secrets.token_urlsafe(16)
+    chunks = (size + IMPORT_CHUNK_BYTES - 1) // IMPORT_CHUNK_BYTES
     db.execute("BEGIN IMMEDIATE")
-    if not student_class_exists(db, class_name):
-        return response(start, "400 Bad Request", {"error": "班级已删除，请重新选择班级"})
-    inserted = db.execute("""INSERT INTO student_imports(class_name,digest) VALUES(?,?)
-                          ON CONFLICT DO NOTHING""", (class_name, file_digest)).rowcount
-    if inserted:
-        db.executemany("INSERT INTO students(name,class_name) VALUES(?,?)", ((name, class_name) for name in names))
-    return response(start, "200 OK", {"count": len(names), "alreadyImported": not inserted})
+    db.execute("""DELETE FROM student_import_chunks WHERE upload_id IN
+                  (SELECT upload_id FROM student_import_uploads WHERE created<=?)""", (now - IMPORT_UPLOAD_TTL,))
+    db.execute("DELETE FROM student_import_uploads WHERE created<=?", (now - IMPORT_UPLOAD_TTL,))
+    db.execute("""INSERT INTO student_import_uploads(upload_id,class_name,size,chunks,kind,created)
+                  VALUES(?,?,?,?,?,?)""", (upload_id, class_name, size, chunks, kind, now))
+    return response(start, "200 OK", {"uploadId": upload_id, "chunks": chunks, "chunkBytes": IMPORT_CHUNK_BYTES})
+
+
+def import_chunk(db, start, payload):
+    row = import_upload_row(db, payload.get("uploadId"))
+    if row is None:
+        return response(start, "400 Bad Request", {"error": "导入会话已过期，请重新导入"})
+    index, data = payload.get("index"), payload.get("data")
+    if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < row["chunks"]:
+        return response(start, "400 Bad Request", {"error": "分片序号无效"})
+    if not isinstance(data, str):
+        return response(start, "400 Bad Request", {"error": "分片内容无效"})
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except ValueError:
+        return response(start, "400 Bad Request", {"error": "分片内容无效"})
+    if len(raw) != min(IMPORT_CHUNK_BYTES, row["size"] - index * IMPORT_CHUNK_BYTES):
+        return response(start, "400 Bad Request", {"error": "分片大小不匹配"})
+    db.execute("INSERT OR REPLACE INTO student_import_chunks(upload_id,idx,data) VALUES(?,?,?)",
+               (row["upload_id"], index, raw))
+    received = db.execute("SELECT COUNT(*) FROM student_import_chunks WHERE upload_id=?",
+                          (row["upload_id"],)).fetchone()[0]
+    return response(start, "200 OK", {"received": received, "total": row["chunks"]})
+
+
+def import_finish(db, start, payload):
+    row = import_upload_row(db, payload.get("uploadId"))
+    if row is None:
+        return response(start, "400 Bad Request", {"error": "导入会话已过期，请重新导入"})
+    parts = db.execute("SELECT data FROM student_import_chunks WHERE upload_id=? ORDER BY idx",
+                       (row["upload_id"],)).fetchall()
+    contents = b"".join(part["data"] for part in parts)
+    if len(parts) != row["chunks"] or len(contents) != row["size"]:
+        return response(start, "400 Bad Request", {"error": "表格分片不完整，请重新导入"})
+    status, body = store_roster(db, row["class_name"], contents, row["kind"])
+    if status == "200 OK":
+        db.execute("DELETE FROM student_import_chunks WHERE upload_id=?", (row["upload_id"],))
+        db.execute("DELETE FROM student_import_uploads WHERE upload_id=?", (row["upload_id"],))
+    return response(start, status, body)
 
 
 def attendance_day(value):
@@ -1215,6 +1310,12 @@ def dispatch(environ, start):
             if path == "/api/students/import":
                 return import_students(environ, db, start)
             payload = body_json(environ)
+            if path == "/api/students/import/start":
+                return import_start(db, start, payload)
+            if path == "/api/students/import/chunk":
+                return import_chunk(db, start, payload)
+            if path == "/api/students/import/finish":
+                return import_finish(db, start, payload)
             if path == "/api/chat/messages":
                 return send_chat_message(db, start, auth["username"], payload)
             if path == "/api/users/role":
