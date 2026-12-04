@@ -665,7 +665,7 @@ test("signs out from the Markdown page's navigation", async () => {
   );
 });
 
-test("updates usage and the open device table from WebSocket snapshots", async () => {
+test("updates the usage overview from WebSocket snapshots", async () => {
   const usage = {
     sources: [
       {
@@ -681,7 +681,6 @@ test("updates usage and the open device table from WebSocket snapshots", async (
         downloadBytes: null,
       },
     ],
-    devices: [],
     observedAt: 1700000000,
   };
   mockDashboard();
@@ -704,32 +703,10 @@ test("updates usage and the open device table from WebSocket snapshots", async (
     expect.anything(),
   );
 
-  const dialog = panel.querySelector("dialog");
-  dialog.showModal = () => {
-    dialog.open = true;
-  };
-  fireEvent.click(within(panel).getByRole("button", { name: "查看详情" }));
-  expect(screen.getByRole("dialog", { name: "设备流量详情" })).toBeVisible();
-  expect(within(dialog).getByText("当前没有在线设备。")).toBeInTheDocument();
+  expect(
+    within(panel).queryByRole("button", { name: "查看详情" }),
+  ).not.toBeInTheDocument();
 
-  const laptop = {
-    deviceId: "laptop",
-    protocol: "xray",
-    name: "笔记本",
-    ips: ["192.0.2.1"],
-    online: true,
-    uploadBytes: 2048,
-    downloadBytes: 4096,
-  };
-  const phone = {
-    deviceId: "phone",
-    protocol: "hysteria2",
-    name: "手机",
-    ips: [],
-    online: false,
-    uploadBytes: 0,
-    downloadBytes: null,
-  };
   const liveUsage = {
     ...usage,
     observedAt: 1700000001,
@@ -747,7 +724,6 @@ test("updates usage and the open device table from WebSocket snapshots", async (
         downloadBytes: 4096,
       },
     ],
-    devices: [laptop, phone],
   };
   pushSnapshot(socket, liveUsage);
   expect(within(panel).getByText("1 个来源 IP")).toBeInTheDocument();
@@ -756,25 +732,17 @@ test("updates usage and the open device table from WebSocket snapshots", async (
   expect(within(panel).getByText("↓ 0 B/s")).toBeInTheDocument();
   const speedCard = within(panel).getByText("上传速度").closest(".usage-card");
   expect(within(speedCard).getByText("1 KiB/s")).toBeInTheDocument();
-  const table = within(dialog).getByRole("table");
-  const laptopRow = within(table).getByRole("row", { name: /笔记本/ });
-  expect(within(laptopRow).getByText("192.0.2.1")).toBeInTheDocument();
-  expect(within(laptopRow).getByText("6 KiB")).toBeInTheDocument();
-  // Offline devices stay out of the details table.
-  expect(
-    within(table).queryByRole("row", { name: /手机/ }),
-  ).not.toBeInTheDocument();
-  expect(within(table).getAllByRole("row")).toHaveLength(2);
-
+  const totalCard = within(panel).getByText("累计流量").closest(".usage-card");
+  expect(within(totalCard).getByText("11 KiB")).toBeInTheDocument();
   pushSnapshot(socket, {
     ...liveUsage,
     observedAt: 1700000002,
-    devices: [phone, { ...laptop, ips: ["192.0.2.2"], downloadBytes: 8192 }],
+    sources: [
+      liveUsage.sources[0],
+      { ...liveUsage.sources[1], downloadBytes: 8192 },
+    ],
   });
-  expect(within(table).getByRole("row", { name: /笔记本/ })).toBe(laptopRow);
-  expect(within(laptopRow).getByText("192.0.2.2")).toBeInTheDocument();
-  expect(within(laptopRow).getByText("8 KiB")).toBeInTheDocument();
-  expect(within(laptopRow).getByText("10 KiB")).toBeInTheDocument();
+  expect(within(totalCard).getByText("15 KiB")).toBeInTheDocument();
 
   // Hovering the curve reads the hovered sample back out via the crosshair tip.
   const area = panel.querySelector(".usage-chart-area");
@@ -801,15 +769,13 @@ test("updates usage and the open device table from WebSocket snapshots", async (
   jest.useFakeTimers();
   try {
     await act(() => socket.onclose({ code: 1006 }));
-    expect(
-      within(dialog).getByText("实时连接已断开，正在重连。"),
-    ).toBeInTheDocument();
-    expect(within(table).getByText("笔记本")).toBeInTheDocument();
+    expect(within(panel).getByText("正在重连")).toBeInTheDocument();
+    expect(within(totalCard).getByText("15 KiB")).toBeInTheDocument();
     act(() => jest.advanceTimersByTime(1000));
     expect(sockets).toHaveLength(2);
     pushSnapshot(sockets[1], usage);
-    expect(within(dialog).queryByRole("table")).not.toBeInTheDocument();
-    expect(within(panel).getByText(/实时更新/)).toBeInTheDocument();
+    expect(within(totalCard).getByText("4 KiB")).toBeInTheDocument();
+    expect(within(panel).getByText("实时更新")).toBeInTheDocument();
   } finally {
     jest.useRealTimers();
   }

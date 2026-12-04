@@ -17,10 +17,6 @@ function formatBytes(bytes) {
   return `${amount.format(bytes)} ${units[index]}`;
 }
 
-function formatMetric(bytes) {
-  return Number.isFinite(bytes) ? formatBytes(bytes) : "未知";
-}
-
 function speed(bytesPerSecond) {
   return Number.isFinite(bytesPerSecond)
     ? `${formatBytes(bytesPerSecond)}/s`
@@ -177,138 +173,10 @@ function UsageCard({ icon, label, value, wide, children }) {
   );
 }
 
-function UsageDetails({ dialog, usage, connection }) {
-  // The details table lists online devices only.
-  const devices = (usage?.devices ?? []).filter(
-    (device) => device.online === true,
-  );
-  const hasDevices = devices.length > 0;
-  const reconnecting = connection === "reconnecting";
-  const incomplete = usage?.detailsIncomplete;
-  let emptyState = "offline";
-  let emptyMessage = "当前没有在线设备。";
-  if (usage === null) {
-    emptyState = "loading";
-    emptyMessage = "正在读取设备详情…";
-  } else if (usage.unavailable || !usage.sources?.length || !usage.devices) {
-    emptyState = "unavailable";
-    emptyMessage = "设备详情未知。";
-  }
-
-  return (
-    <dialog
-      ref={dialog}
-      className={`ui-panel usage-dialog${hasDevices ? "" : " usage-dialog-empty"}`}
-      aria-labelledby="usage-details-title"
-    >
-      <header className="usage-dialog-header">
-        <h3 id="usage-details-title">设备流量详情</h3>
-        <form method="dialog">
-          <button
-            type="submit"
-            className="ui-button usage-dialog-close"
-            aria-label="关闭"
-          />
-        </form>
-      </header>
-      <div className="usage-dialog-body">
-        {hasDevices ? (
-          <>
-            {reconnecting && (
-              <p className="usage-reconnecting" role="status">
-                实时连接已断开，正在重连。
-              </p>
-            )}
-            <div
-              className="usage-table-scroll"
-              role="region"
-              aria-label="设备流量表"
-              tabIndex={0}
-            >
-              <table className="usage-table">
-                <thead>
-                  <tr>
-                    <th scope="col">设备名</th>
-                    <th scope="col">累计流量</th>
-                    <th scope="col">来源 IP</th>
-                    <th scope="col">节点</th>
-                    <th scope="col">上传</th>
-                    <th scope="col">下载</th>
-                    <th scope="col">状态</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {devices.map(
-                    (
-                      {
-                        deviceId,
-                        protocol,
-                        name,
-                        ips,
-                        uploadBytes,
-                        downloadBytes,
-                        online = true,
-                      },
-                      index,
-                    ) => (
-                      <tr key={deviceId ?? index}>
-                        <th scope="row">{name ?? "未知设备"}</th>
-                        <td>
-                          {uploadBytes == null || downloadBytes == null
-                            ? "未知"
-                            : formatMetric(uploadBytes + downloadBytes)}
-                        </td>
-                        <td>
-                          {ips?.length
-                            ? ips.map((ip) => (
-                                <span className="usage-ip" key={ip}>
-                                  {ip}
-                                </span>
-                              ))
-                            : "未知"}
-                        </td>
-                        <td>{protocols[protocol].name}</td>
-                        <td>{formatMetric(uploadBytes)}</td>
-                        <td>{formatMetric(downloadBytes)}</td>
-                        <td>
-                          {online === null ? "未知" : online ? "在线" : "离线"}
-                        </td>
-                      </tr>
-                    ),
-                  )}
-                </tbody>
-              </table>
-            </div>
-            <p className="usage-note usage-scroll-hint">左右滑动查看全部列</p>
-          </>
-        ) : (
-          <div
-            className={`usage-empty-state usage-empty-${emptyState}`}
-            role="status"
-          >
-            <span className="usage-empty-icon" aria-hidden="true" />
-            <p>{emptyMessage}</p>
-            {reconnecting && (
-              <p className="usage-note">实时连接已断开，正在重连。</p>
-            )}
-          </div>
-        )}
-        {incomplete && (
-          <p className="usage-note usage-details-note">
-            部分设备详情不可用。共享凭据的流量按身份汇总，Hysteria 2
-            节点暂未提供来源 IP。
-          </p>
-        )}
-      </div>
-    </dialog>
-  );
-}
-
 export default function SubscriptionUsage() {
   const [usage, setUsage] = useState(null);
   const [history, setHistory] = useState([]);
   const [connection, setConnection] = useState("connecting");
-  const dialog = useRef(null);
   const previous = useRef(null);
 
   useEffect(() => {
@@ -469,19 +337,9 @@ export default function SubscriptionUsage() {
       aria-labelledby="usage-title"
     >
       <div className="usage-heading">
-        <div className="usage-heading-actions">
-          <h2 id="usage-title" className="ui-section-title">
-            连接与流量
-          </h2>
-          <button
-            type="button"
-            className="ui-button usage-details-trigger"
-            aria-haspopup="dialog"
-            onClick={() => dialog.current.showModal()}
-          >
-            查看详情
-          </button>
-        </div>
+        <h2 id="usage-title" className="ui-section-title">
+          连接与流量
+        </h2>
         <span className="usage-note">
           {
             {
@@ -581,7 +439,6 @@ export default function SubscriptionUsage() {
               : "服务端尚未接入节点统计。"}
         </p>
       )}
-      <UsageDetails dialog={dialog} usage={usage} connection={connection} />
     </section>
   );
 }
